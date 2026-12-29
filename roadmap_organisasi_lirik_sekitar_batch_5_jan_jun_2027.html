@@ -1,0 +1,2015 @@
+<!DOCTYPE html>
+<html lang="id" class="scroll-smooth">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Roadmap Organisasi Lirik Sekitar — Batch 5 (Jan–Jun 2027)</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Playfair Display & Plus Jakarta Sans -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;1,500&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDK (Real-time Chat & Auth) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'lirik-sekitar-batch5';
+        const rawConfig = typeof __firebase_config !== 'undefined' ? __firebase_config : null;
+        const LOCAL_CHAT_KEY = 'lirik_sekitar_local_chat_v2';
+        const LOCAL_AUTH_KEY = 'lirik_sekitar_auth_session_v1';
+
+        const LOCAL_AUTH_USERS = [
+            { email: 'admin@liriksekitar.id', password: 'lirikbatch5', name: 'Admin Lirik', division: 'Pengurus Inti' },
+            { email: 'tim@liriksekitar.id', password: 'batch5ok', name: 'Anggota Tim', division: 'Pengembangan & Pemberdayaan' }
+        ];
+
+        window.lirikChat = {
+            enabled: false,
+            authMode: 'local',
+            db: null,
+            auth: null,
+            user: null,
+            appId,
+            messages: [],
+            unsubscribe: null
+        };
+
+        async function initChatBackend() {
+            const statusEl = document.getElementById('chat-sync-status');
+            if (!rawConfig) {
+                window.lirikChat.authMode = 'local';
+                if (statusEl) statusEl.textContent = 'Mode Lokal • Tersimpan di Browser';
+                loadLocalChatMessages();
+                restoreLocalSession();
+                return;
+            }
+            try {
+                const firebaseConfig = JSON.parse(rawConfig);
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                const db = getFirestore(app);
+
+                window.lirikChat.authMode = 'firebase';
+                window.lirikChat.auth = auth;
+                window.lirikChat.db = db;
+
+                onAuthStateChanged(auth, (user) => {
+                    window.lirikChat.user = user;
+                    window.lirikChat.enabled = !!user;
+                    if (user) {
+                        if (statusEl) statusEl.textContent = 'Terhubung • Sinkron Real-Time';
+                        subscribeMessages();
+                        const email = user.email || 'Anggota';
+                        const displayName = user.displayName || email.split('@')[0];
+                        if (typeof window.onAuthSuccess === 'function') {
+                            window.onAuthSuccess({ email, name: displayName, division: '', mode: 'firebase' });
+                        }
+                    } else {
+                        if (window.lirikChat.unsubscribe) {
+                            window.lirikChat.unsubscribe();
+                            window.lirikChat.unsubscribe = null;
+                        }
+                        if (statusEl) statusEl.textContent = 'Menunggu Login...';
+                        if (typeof window.showAuthGate === 'function') {
+                            window.showAuthGate();
+                        }
+                    }
+                });
+            } catch (err) {
+                console.error('Chat init fallback:', err);
+                window.lirikChat.authMode = 'local';
+                if (statusEl) statusEl.textContent = 'Mode Lokal (Offline)';
+                loadLocalChatMessages();
+                restoreLocalSession();
+            }
+        }
+
+        function restoreLocalSession() {
+            try {
+                const raw = localStorage.getItem(LOCAL_AUTH_KEY);
+                if (raw) {
+                    const session = JSON.parse(raw);
+                    if (session && session.email) {
+                        if (typeof window.onAuthSuccess === 'function') {
+                            window.onAuthSuccess({ ...session, mode: 'local' });
+                        }
+                        return;
+                    }
+                }
+            } catch (_) {}
+            if (typeof window.showAuthGate === 'function') {
+                window.showAuthGate();
+            }
+        }
+
+        window.loginWithAuthGate = async function ({ email, password, division }) {
+            const cleanEmail = (email || '').trim().toLowerCase();
+            if (!cleanEmail || !password) throw new Error('Email dan password wajib diisi.');
+
+            if (window.lirikChat.authMode === 'firebase' && window.lirikChat.auth) {
+                try {
+                    const cred = await signInWithEmailAndPassword(window.lirikChat.auth, cleanEmail, password);
+                    if (division) {
+                        try {
+                            const prof = JSON.parse(localStorage.getItem('lirik_sekitar_chat_profile_v1') || '{}');
+                            localStorage.setItem('lirik_sekitar_chat_profile_v1', JSON.stringify({
+                                sender: prof.sender || cred.user.displayName || cleanEmail.split('@')[0],
+                                division
+                            }));
+                        } catch (_) {}
+                    }
+                    return;
+                } catch (err) {
+                    const localFallback = LOCAL_AUTH_USERS.find(u => u.email.toLowerCase() === cleanEmail && u.password === password);
+                    if (localFallback) {
+                        const session = { email: localFallback.email, name: localFallback.name, division: division || localFallback.division };
+                        localStorage.setItem(LOCAL_AUTH_KEY, JSON.stringify(session));
+                        if (typeof window.onAuthSuccess === 'function') {
+                            window.onAuthSuccess({ ...session, mode: 'local' });
+                        }
+                        return;
+                    }
+                    throw new Error('Email atau password salah, atau akun belum terdaftar.');
+                }
+            }
+
+            const match = LOCAL_AUTH_USERS.find(u => u.email.toLowerCase() === cleanEmail && u.password === password);
+            if (!match) {
+                throw new Error('Email atau password salah. Coba: admin@liriksekitar.id / lirikbatch5');
+            }
+            const session = { email: match.email, name: match.name, division: division || match.division };
+            localStorage.setItem(LOCAL_AUTH_KEY, JSON.stringify(session));
+            if (typeof window.onAuthSuccess === 'function') {
+                window.onAuthSuccess({ ...session, mode: 'local' });
+            }
+        };
+
+        window.logoutFromAuthGate = async function () {
+            if (window.lirikChat.authMode === 'firebase' && window.lirikChat.auth) {
+                try { await signOut(window.lirikChat.auth); } catch (_) {}
+            }
+            try { localStorage.removeItem(LOCAL_AUTH_KEY); } catch (_) {}
+            if (typeof window.showAuthGate === 'function') window.showAuthGate();
+        };
+
+        function subscribeMessages() {
+            const { db, user, appId, unsubscribe } = window.lirikChat;
+            if (!user || !db) return;
+            if (unsubscribe) unsubscribe();
+
+            const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'lirik_team_chat');
+            window.lirikChat.unsubscribe = onSnapshot(colRef, (snapshot) => {
+                const list = [];
+                snapshot.forEach((docSnap) => {
+                    const data = docSnap.data() || {};
+                    list.push({
+                        id: docSnap.id,
+                        channel: data.channel || 'umum',
+                        sender: data.sender || 'Anggota',
+                        division: data.division || 'Pengurus Inti',
+                        text: data.text || '',
+                        createdAtMs: data.createdAtMs || (data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now()),
+                        uid: data.uid || ''
+                    });
+                });
+                list.sort((a, b) => a.createdAtMs - b.createdAtMs);
+                window.lirikChat.messages = list;
+                if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
+            }, (err) => {
+                console.error('Chat snapshot error:', err);
+                loadLocalChatMessages();
+            });
+        }
+
+        function loadLocalChatMessages() {
+            try {
+                const raw = localStorage.getItem(LOCAL_CHAT_KEY);
+                if (raw) {
+                    window.lirikChat.messages = JSON.parse(raw);
+                } else {
+                    window.lirikChat.messages = [
+                        {
+                            id: 'welcome-1',
+                            channel: 'umum',
+                            sender: 'Sekretariat',
+                            division: 'Pengurus Inti',
+                            text: 'Selamat datang di Ruang Pesan Lirik Sekitar Batch 5! Gunakan tab ini untuk koordinasi lintas divisi, update Lirik Journal, atau diskusi BCSF.',
+                            createdAtMs: Date.now() - 3600000,
+                            uid: 'system'
+                        }
+                    ];
+                }
+            } catch (_) {
+                window.lirikChat.messages = [];
+            }
+            if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
+        }
+
+        window.sendChatMessageToBackend = async function ({ channel, sender, division, text }) {
+            const nowMs = Date.now();
+            const { enabled, db, user, appId } = window.lirikChat;
+            const msgChannel = channel || 'umum';
+
+            if (enabled && user && db) {
+                const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'lirik_team_chat');
+                await addDoc(colRef, {
+                    channel: msgChannel,
+                    sender,
+                    division,
+                    text,
+                    uid: user.uid,
+                    createdAtMs: nowMs,
+                    createdAt: serverTimestamp()
+                });
+                return;
+            }
+
+            const nextList = [
+                ...(window.lirikChat.messages || []),
+                {
+                    id: 'local-' + nowMs,
+                    channel: msgChannel,
+                    sender,
+                    division,
+                    text,
+                    createdAtMs: nowMs,
+                    uid: 'local-user'
+                }
+            ];
+            window.lirikChat.messages = nextList;
+            localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(nextList));
+            if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
+        };
+
+        window.addEventListener('DOMContentLoaded', () => {
+            initChatBackend();
+        });
+    </script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        serif: ['"Playfair Display"', 'Georgia', 'serif'],
+                        sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+                    },
+                    colors: {
+                        cream: {
+                            DEFAULT: '#F7F9FA',
+                            50: '#FFFFFF',
+                            100: '#F7F9FA',
+                            200: '#EDF3F6',
+                            300: '#DDE8EE',
+                        },
+                        maroon: {
+                            DEFAULT: '#0B4F6C',
+                            light: '#1199C4',
+                            dark: '#0A3D52',
+                            deep: '#072C3B',
+                            soft: '#EAF6FA',
+                        },
+                        gold: {
+                            DEFAULT: '#F5C42F',
+                            light: '#FDE047',
+                            dark: '#D99E00',
+                            soft: '#FEF9E7',
+                        },
+                        charcoal: {
+                            DEFAULT: '#1E293B',
+                            muted: '#475569',
+                            subtle: '#64748B',
+                        }
+                    },
+                    boxShadow: {
+                        'editorial': '0 4px 20px -4px rgba(11, 79, 108, 0.08), 0 2px 6px -2px rgba(11, 79, 108, 0.04)',
+                        'editorial-lg': '0 12px 32px -8px rgba(11, 79, 108, 0.16)',
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            background-color: #F7F9FA;
+            color: #1E293B;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            background-image: radial-gradient(rgba(17, 153, 196, 0.05) 1px, transparent 0);
+            background-size: 28px 28px;
+        }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        .progress-fill { transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+        .lirik-check {
+            appearance: none;
+            -webkit-appearance: none;
+            width: 1.2rem;
+            height: 1.2rem;
+            border: 1.5px solid #1199C4;
+            border-radius: 0.375rem;
+            background-color: #FFFFFF;
+            cursor: pointer;
+            display: inline-grid;
+            place-content: center;
+            flex-shrink: 0;
+            transition: all 0.2s ease;
+        }
+        .lirik-check:hover { border-color: #0B4F6C; background-color: #EAF6FA; }
+        .lirik-check:checked { background-color: #0B4F6C; border-color: #0B4F6C; }
+        .lirik-check:checked::after {
+            content: "";
+            width: 0.35rem;
+            height: 0.6rem;
+            border: solid #FFFFFF;
+            border-width: 0 2px 2px 0;
+            transform: rotate(45deg) translate(-1px, -1px);
+        }
+        .tab-panel { animation: fadeUp 0.32s cubic-bezier(0.16, 1, 0.3, 1); }
+        @keyframes fadeUp {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        @media print {
+            .no-print { display: none !important; }
+            body { background: #FFFFFF !important; color: #1E293B !important; font-size: 11px !important; }
+            .tab-panel { display: block !important; opacity: 1 !important; animation: none !important; page-break-before: always; }
+            .tab-panel:first-of-type { page-break-before: auto; }
+            .print-card { box-shadow: none !important; border: 1px solid #DDE8EE !important; break-inside: avoid; }
+            .hero-banner { background: #0A3D52 !important; color: #FFFFFF !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        }
+    </style>
+</head>
+<body class="antialiased min-h-screen flex flex-col selection:bg-maroon selection:text-cream">
+
+    <!-- GERBANG LOGIN (FULL-SCREEN AUTH GATE) -->
+    <div id="auth-gate" class="fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6 bg-gradient-to-br from-maroon-deep via-maroon-dark to-maroon overflow-y-auto no-print">
+        <div class="fixed -top-32 -right-32 w-[28rem] h-[28rem] rounded-full border border-maroon-light/25 pointer-events-none"></div>
+        <div class="fixed -bottom-40 -left-40 w-[30rem] h-[30rem] rounded-full border border-gold/15 pointer-events-none"></div>
+
+        <div class="relative z-10 w-full max-w-md bg-white rounded-3xl shadow-editorial-lg border border-gold/30 overflow-hidden my-auto">
+            <div class="h-1.5 bg-gradient-to-r from-maroon via-maroon-light to-gold"></div>
+            <div class="p-7 sm:p-9">
+                <div class="flex flex-col items-center text-center mb-7">
+                    <div class="w-16 h-12 rounded-2xl bg-cream-50 border border-cream-300 shadow-editorial p-1.5 flex items-center justify-center mb-4">
+                        <svg viewBox="0 0 120 75" class="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-label="Logo Lirik Sekitar">
+                            <path d="M28 32 C38 14, 74 12, 92 31 C86 35, 76 37, 68 38 C71 29, 64 20, 54 20 C46 20, 41 26, 39 33 Z" fill="#F8CE3B"/>
+                            <path d="M24 27 C27 25, 31 24, 34 26 C35 28, 32 30, 28 30 Z" fill="#FDE047"/>
+                            <ellipse cx="18" cy="24" rx="5.5" ry="2.8" fill="#F8CE3B" transform="rotate(-15 18 24)"/>
+                            <path d="M22 36 C34 55, 72 60, 96 42 C90 40, 82 41, 74 44 C64 49, 48 48, 38 39 Z" fill="#1199C4"/>
+                            <path d="M78 39 C86 36, 95 36, 102 41 C96 43, 88 43, 81 44 Z" fill="#1CA8D4"/>
+                            <ellipse cx="107" cy="46" rx="5.5" ry="2.6" fill="#1199C4" transform="rotate(14 107 46)"/>
+                            <ellipse cx="96" cy="51" rx="3.5" ry="1.8" fill="#1CA8D4"/>
+                            <ellipse cx="56" cy="36" rx="14.5" ry="18" fill="#111111" stroke="#FFFFFF" stroke-width="2.6"/>
+                            <ellipse cx="61" cy="29" rx="2.6" ry="3.2" fill="#FFFFFF"/>
+                        </svg>
+                    </div>
+                    <h1 class="font-serif text-2xl font-bold text-maroon-dark leading-tight">Lirik Sekitar</h1>
+                    <p class="text-xs font-semibold text-gold-dark uppercase tracking-widest mt-1">Batch 5 • Jan–Jun 2027</p>
+                    <p class="text-xs text-charcoal-muted mt-2 max-w-xs leading-relaxed">Masuk ke workspace internal untuk mengakses roadmap, 7 divisi, KPI, database BCSF, Lirik Journal, dan ruang pesan tim.</p>
+                </div>
+
+                <div id="auth-error-box" class="hidden mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium flex items-start gap-2">
+                    <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+                    <span id="auth-error-text"></span>
+                </div>
+
+                <form id="auth-login-form" onsubmit="handleAuthLogin(event)" class="space-y-4">
+                    <div>
+                        <label class="block text-xs font-semibold text-charcoal-muted mb-1.5">Email Terdaftar</label>
+                        <div class="relative">
+                            <i data-lucide="mail" class="w-4 h-4 text-charcoal-subtle absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+                            <input type="email" id="auth-email" required autocomplete="email" placeholder="admin@liriksekitar.id" class="w-full pl-10 pr-3.5 py-2.5 text-sm bg-cream-50 border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-charcoal-muted mb-1.5">Password</label>
+                        <div class="relative">
+                            <i data-lucide="lock" class="w-4 h-4 text-charcoal-subtle absolute left-3.5 top-1/2 -translate-y-1/2"></i>
+                            <input type="password" id="auth-password" required autocomplete="current-password" placeholder="Masukkan password..." class="w-full pl-10 pr-10 py-2.5 text-sm bg-cream-50 border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon">
+                            <button type="button" onclick="toggleAuthPasswordVisibility()" class="absolute right-3 top-1/2 -translate-y-1/2 text-charcoal-subtle hover:text-maroon p-0.5">
+                                <i data-lucide="eye" id="auth-eye-icon" class="w-4 h-4"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-charcoal-muted mb-1.5">Divisi <span class="font-normal text-charcoal-subtle">(opsional)</span></label>
+                        <select id="auth-division" class="w-full px-3.5 py-2.5 text-sm font-medium bg-cream-50 border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon cursor-pointer">
+                            <option value="">Otomatis sesuai akun</option>
+                            <option value="Pengurus Inti">Pengurus Inti</option>
+                            <option value="Kewirausahaan, Inventaris & Logistik">Kewirausahaan, Inventaris &amp; Logistik</option>
+                            <option value="Hubungan & Relasi">Hubungan &amp; Relasi</option>
+                            <option value="Pengembangan & Pemberdayaan">Pengembangan &amp; Pemberdayaan</option>
+                            <option value="ELSIS">ELSIS</option>
+                            <option value="Manajemen Acara">Manajemen Acara</option>
+                            <option value="Kreatif & Media">Kreatif &amp; Media</option>
+                        </select>
+                    </div>
+                    <button type="submit" id="auth-submit-btn" class="w-full mt-2 py-3 px-4 rounded-xl bg-maroon hover:bg-maroon-dark text-cream font-semibold text-sm shadow-sm transition-colors inline-flex items-center justify-center gap-2">
+                        <i data-lucide="log-in" class="w-4 h-4 text-gold-light"></i>
+                        <span>Masuk ke Workspace</span>
+                    </button>
+                </form>
+
+                <div class="mt-6 pt-5 border-t border-cream-200 text-center space-y-1">
+                    <p class="text-[11px] text-charcoal-subtle">Mode Lokal Demo: <strong>admin@liriksekitar.id</strong> / <strong>lirikbatch5</strong></p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Sticky Header & Navigation -->
+    <header id="app-header" class="hidden sticky top-0 z-40 bg-cream/95 backdrop-blur-md border-b border-cream-300 shadow-sm no-print">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="h-16 flex items-center justify-between gap-3">
+                <button onclick="switchTab('beranda')" class="flex items-center gap-3 text-left group">
+                    <div class="w-10 h-10 rounded-xl bg-white border border-cream-300 flex items-center justify-center shadow-editorial group-hover:border-maroon-light transition-colors p-1">
+                        <svg viewBox="0 0 120 75" class="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-label="Logo Lirik Sekitar">
+                            <path d="M28 32 C38 14, 74 12, 92 31 C86 35, 76 37, 68 38 C71 29, 64 20, 54 20 C46 20, 41 26, 39 33 Z" fill="#F8CE3B"/>
+                            <path d="M24 27 C27 25, 31 24, 34 26 C35 28, 32 30, 28 30 Z" fill="#FDE047"/>
+                            <ellipse cx="18" cy="24" rx="5.5" ry="2.8" fill="#F8CE3B" transform="rotate(-15 18 24)"/>
+                            <path d="M22 36 C34 55, 72 60, 96 42 C90 40, 82 41, 74 44 C64 49, 48 48, 38 39 Z" fill="#1199C4"/>
+                            <path d="M78 39 C86 36, 95 36, 102 41 C96 43, 88 43, 81 44 Z" fill="#1CA8D4"/>
+                            <ellipse cx="107" cy="46" rx="5.5" ry="2.6" fill="#1199C4" transform="rotate(14 107 46)"/>
+                            <ellipse cx="96" cy="51" rx="3.5" ry="1.8" fill="#1CA8D4"/>
+                            <ellipse cx="56" cy="36" rx="14.5" ry="18" fill="#111111" stroke="#FFFFFF" stroke-width="2.6"/>
+                            <ellipse cx="61" cy="29" rx="2.6" ry="3.2" fill="#FFFFFF"/>
+                        </svg>
+                    </div>
+                    <div class="hidden sm:block">
+                        <div class="font-serif font-bold text-maroon-dark text-base leading-none">Lirik Sekitar</div>
+                        <div class="text-[11px] font-medium text-charcoal-subtle tracking-wide uppercase mt-1">Batch 5 • Jan–Jun 2027</div>
+                    </div>
+                </button>
+
+                <div class="flex-1 max-w-xs mx-2 hidden md:block">
+                    <div class="flex items-center justify-between text-[11px] font-semibold text-charcoal-muted mb-1">
+                        <span>Progres Batch 5</span>
+                        <span id="nav-progress-text" class="text-maroon font-bold">0%</span>
+                    </div>
+                    <div class="h-2 bg-cream-200 rounded-full overflow-hidden border border-cream-300">
+                        <div id="nav-progress-bar" class="progress-fill h-full bg-gradient-to-r from-maroon via-maroon-light to-gold rounded-full" style="width: 0%"></div>
+                    </div>
+                </div>
+
+                <div class="flex items-center gap-2">
+                    <span class="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-maroon-soft text-maroon-dark text-xs font-semibold border border-maroon/10 max-w-[160px] truncate">
+                        <i data-lucide="user-check" class="w-3.5 h-3.5 text-maroon shrink-0"></i>
+                        <span id="header-user-name" class="truncate">Pengurus</span>
+                    </span>
+                    <button onclick="switchTab('pesan')" class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-maroon-dark bg-gold-soft hover:bg-gold/40 rounded-lg transition-colors border border-gold/60 relative">
+                        <i data-lucide="message-circle" class="w-3.5 h-3.5 text-maroon"></i>
+                        <span>Pesan</span>
+                        <span id="chat-unread-badge" class="hidden min-w-[18px] h-[18px] px-1 rounded-full bg-maroon text-cream text-[10px] font-bold items-center justify-center">0</span>
+                    </button>
+                    <button onclick="openResetModal()" class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-charcoal-muted hover:text-maroon hover:bg-maroon-soft rounded-lg transition-colors border border-cream-300">
+                        <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                        <span class="hidden sm:inline">Reset</span>
+                    </button>
+                    <button onclick="window.print()" class="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-cream bg-maroon hover:bg-maroon-dark rounded-lg shadow-sm transition-colors">
+                        <i data-lucide="printer" class="w-3.5 h-3.5 text-gold-light"></i>
+                        <span>Cetak / PDF</span>
+                    </button>
+                    <button onclick="handleAuthLogout()" title="Keluar" class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 rounded-lg transition-colors border border-red-200">
+                        <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                        <span class="hidden sm:inline">Keluar</span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="pb-2 md:hidden">
+                <div class="flex items-center justify-between text-[10px] font-semibold text-charcoal-muted mb-1">
+                    <span>Progres Keseluruhan Batch 5</span>
+                    <span id="nav-progress-text-mobile" class="text-maroon font-bold">0%</span>
+                </div>
+                <div class="h-1.5 bg-cream-200 rounded-full overflow-hidden">
+                    <div id="nav-progress-bar-mobile" class="progress-fill h-full bg-gradient-to-r from-maroon to-gold rounded-full" style="width: 0%"></div>
+                </div>
+            </div>
+
+            <nav class="flex gap-1 overflow-x-auto no-scrollbar -mb-px" id="main-tabs">
+                <button data-tab="beranda" onclick="switchTab('beranda')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="book-open" class="w-4 h-4"></i> Beranda</button>
+                <button data-tab="divisi" onclick="switchTab('divisi')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="sitemap" class="w-4 h-4"></i> Struktur &amp; Divisi</button>
+                <button data-tab="roadmap" onclick="switchTab('roadmap')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="calendar-range" class="w-4 h-4"></i> Roadmap 6 Bulan</button>
+                <button data-tab="ekosistem" onclick="switchTab('ekosistem')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="network" class="w-4 h-4"></i> Ekosistem BCSF &amp; Yayasan</button>
+                <button data-tab="kpi" onclick="switchTab('kpi')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="target" class="w-4 h-4"></i> Target, KPI &amp; Evaluasi</button>
+                <button data-tab="journal" onclick="switchTab('journal')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="newspaper" class="w-4 h-4"></i> Lirik Journal (24)</button>
+                <button data-tab="catatan" onclick="switchTab('catatan')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="sticky-note" class="w-4 h-4"></i> Catatan</button>
+                <button data-tab="pesan" onclick="switchTab('pesan')" class="main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-all flex items-center gap-2"><i data-lucide="message-square-text" class="w-4 h-4"></i> Pesan</button>
+            </nav>
+        </div>
+    </header>
+
+    <!-- Main Content -->
+    <main id="app-main" class="hidden flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+
+        <!-- TAB 1: BERANDA -->
+        <section id="panel-beranda" class="tab-panel space-y-8">
+            <div class="hero-banner relative overflow-hidden rounded-3xl bg-gradient-to-br from-maroon-deep via-maroon-dark to-maroon p-7 sm:p-10 lg:p-12 text-cream shadow-editorial-lg border border-gold/40">
+                <div class="absolute -top-24 -right-24 w-96 h-96 rounded-full border border-maroon-light/30 pointer-events-none"></div>
+                <div class="absolute -top-16 -right-16 w-72 h-72 rounded-full border border-gold/20 pointer-events-none"></div>
+                <div class="absolute bottom-0 left-0 right-0 h-1.5 bg-gradient-to-r from-maroon-light via-gold to-maroon-light opacity-90"></div>
+                <div class="relative z-10 max-w-4xl">
+                    <div class="flex flex-wrap items-center gap-3 mb-5">
+                        <div class="w-14 h-10 rounded-xl bg-white/95 shadow-md p-1 flex items-center justify-center border border-gold/50">
+                            <svg viewBox="0 0 120 75" class="w-full h-full" xmlns="http://www.w3.org/2000/svg" aria-label="Logo Lirik Sekitar">
+                                <path d="M28 32 C38 14, 74 12, 92 31 C86 35, 76 37, 68 38 C71 29, 64 20, 54 20 C46 20, 41 26, 39 33 Z" fill="#F8CE3B"/>
+                                <path d="M24 27 C27 25, 31 24, 34 26 C35 28, 32 30, 28 30 Z" fill="#FDE047"/>
+                                <ellipse cx="18" cy="24" rx="5.5" ry="2.8" fill="#F8CE3B" transform="rotate(-15 18 24)"/>
+                                <path d="M22 36 C34 55, 72 60, 96 42 C90 40, 82 41, 74 44 C64 49, 48 48, 38 39 Z" fill="#1199C4"/>
+                                <path d="M78 39 C86 36, 95 36, 102 41 C96 43, 88 43, 81 44 Z" fill="#1CA8D4"/>
+                                <ellipse cx="107" cy="46" rx="5.5" ry="2.6" fill="#1199C4" transform="rotate(14 107 46)"/>
+                                <ellipse cx="96" cy="51" rx="3.5" ry="1.8" fill="#1CA8D4"/>
+                                <ellipse cx="56" cy="36" rx="14.5" ry="18" fill="#111111" stroke="#FFFFFF" stroke-width="2.6"/>
+                                <ellipse cx="61" cy="29" rx="2.6" ry="3.2" fill="#FFFFFF"/>
+                            </svg>
+                        </div>
+                        <div class="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-full bg-white/10 border border-gold/50 text-gold-light text-xs font-medium tracking-wide">
+                            <span class="w-1.5 h-1.5 rounded-full bg-gold"></span> Periode: Januari–Juni 2027 • 6 Bulan
+                        </div>
+                    </div>
+                    <h2 class="font-serif text-3xl sm:text-4xl font-bold mb-3">BUILD THE FOUNDATION, AMPLIFY THE IMPACT.</h2>
+                    <p class="text-sm sm:text-base text-cream-200 max-w-3xl leading-relaxed">Roadmap Organisasi Lirik Sekitar Batch 5 — memperkuat fondasi kelembagaan, kemandirian finansial, ekosistem BCSF, pemberdayaan anggota, dan eksistensi digital.</p>
+                    <div class="mt-7 flex flex-wrap gap-3 no-print">
+                        <button onclick="switchTab('roadmap')" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gold hover:bg-gold-light text-maroon-deep font-semibold text-sm transition-colors shadow-sm"><i data-lucide="check-square" class="w-4 h-4"></i> Mulai Checklist Roadmap</button>
+                        <button onclick="switchTab('divisi')" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-cream/10 hover:bg-cream/20 text-cream border border-cream/30 font-medium text-sm transition-colors"><i data-lucide="layers" class="w-4 h-4"></i> Jelajahi 7 Divisi</button>
+                        <button onclick="switchTab('pesan')" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-cream/10 hover:bg-cream/20 text-cream border border-cream/30 font-medium text-sm transition-colors"><i data-lucide="message-circle" class="w-4 h-4"></i> Buka Ruang Pesan</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- I. Latar Belakang -->
+            <div class="print-card bg-cream-50 rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                <div class="flex items-center gap-3 mb-5">
+                    <span class="px-2.5 py-1 rounded-md bg-maroon-soft text-maroon text-xs font-bold tracking-widest uppercase">I</span>
+                    <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Latar Belakang</h2>
+                </div>
+                <div class="space-y-4 text-sm sm:text-base text-charcoal leading-relaxed max-w-4xl">
+                    <p>Lirik Sekitar merupakan komunitas yang bergerak dalam bidang sosial, pendidikan, dan kebudayaan dengan semangat <em class="font-serif text-maroon font-semibold">Melirik untuk Berkisah dan Berkasih</em>.</p>
+                    <p>Memasuki Batch 5, Lirik Sekitar diarahkan untuk mengalami pengembangan organisasi yang lebih terstruktur, profesional, mandiri, dan berkelanjutan.</p>
+                    <p>Periode enam bulan ini tidak hanya difokuskan pada pelaksanaan program kerja, tetapi juga pada penguatan fondasi kelembagaan, pengembangan unit usaha, peningkatan kualitas anggota, perluasan jejaring komunitas, serta peningkatan eksistensi digital.</p>
+                    <p>Melalui Batch 5, Lirik Sekitar diharapkan mulai membangun sistem organisasi yang dapat diwariskan dan terus berkembang meskipun terjadi pergantian kepengurusan.</p>
+                    <p class="font-medium text-maroon-dark border-l-4 border-gold pl-4 py-1 bg-gold-soft/50 rounded-r-lg">Oleh karena itu, Batch 5 menjadi periode penting untuk memperkuat internal organisasi sekaligus memperluas kontribusi Lirik Sekitar di lingkungan masyarakat.</p>
+                </div>
+            </div>
+
+            <!-- II. Arah Strategis & 5 Fokus Strategis -->
+            <div class="space-y-5">
+                <div>
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="px-2.5 py-1 rounded-md bg-maroon-soft text-maroon text-xs font-bold tracking-widest uppercase">II</span>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Arah Strategis Batch 5</h2>
+                    </div>
+                    <p class="text-sm sm:text-base text-charcoal-muted max-w-3xl"><strong class="text-maroon">BUILD THE FOUNDATION, AMPLIFY THE IMPACT.</strong> Membangun fondasi organisasi yang kuat, memperluas dampak sosial, serta menciptakan ekosistem komunitas yang mandiri dan berkelanjutan.</p>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial hover:border-gold transition-all group">
+                        <div class="w-10 h-10 rounded-xl bg-maroon-soft text-maroon flex items-center justify-center mb-4 font-serif font-bold text-lg group-hover:bg-maroon group-hover:text-cream transition-colors">1</div>
+                        <h3 class="font-serif text-lg font-bold text-maroon-dark mb-2">Institutional Development</h3>
+                        <p class="text-sm text-charcoal-muted leading-relaxed">Mempersiapkan transformasi kelembagaan Lirik Sekitar menuju yayasan melalui penguatan administrasi, legalitas, tata kelola, sistem organisasi, dan kesiapan kelembagaan.</p>
+                    </div>
+                    <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial hover:border-gold transition-all group">
+                        <div class="w-10 h-10 rounded-xl bg-gold-soft text-gold-dark flex items-center justify-center mb-4 font-serif font-bold text-lg group-hover:bg-gold group-hover:text-maroon-deep transition-colors">2</div>
+                        <h3 class="font-serif text-lg font-bold text-maroon-dark mb-2">Financial Sustainability</h3>
+                        <p class="text-sm text-charcoal-muted leading-relaxed">Mengembangkan unit usaha komunitas sebagai sumber pendanaan mandiri serta membangun sistem pengelolaan keuangan yang transparan dan berkelanjutan.</p>
+                    </div>
+                    <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial hover:border-gold transition-all group">
+                        <div class="w-10 h-10 rounded-xl bg-maroon-soft text-maroon flex items-center justify-center mb-4 font-serif font-bold text-lg group-hover:bg-maroon group-hover:text-cream transition-colors">3</div>
+                        <h3 class="font-serif text-lg font-bold text-maroon-dark mb-2">Community Ecosystem</h3>
+                        <p class="text-sm text-charcoal-muted leading-relaxed">Membangun jejaring dan ekosistem kolaborasi antarkomunitas melalui Bandung Community Social Forum (BCSF).</p>
+                    </div>
+                    <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial hover:border-gold transition-all group">
+                        <div class="w-10 h-10 rounded-xl bg-gold-soft text-gold-dark flex items-center justify-center mb-4 font-serif font-bold text-lg group-hover:bg-gold group-hover:text-maroon-deep transition-colors">4</div>
+                        <h3 class="font-serif text-lg font-bold text-maroon-dark mb-2">Member Empowerment</h3>
+                        <p class="text-sm text-charcoal-muted leading-relaxed">Meningkatkan kualitas, kapasitas, potensi, dan keterlibatan anggota melalui program pengembangan internal dan pemberdayaan eksternal.</p>
+                    </div>
+                    <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial hover:border-gold transition-all group md:col-span-2 flex flex-col justify-center">
+                        <div class="flex items-start gap-4">
+                            <div class="w-10 h-10 rounded-xl bg-maroon-soft text-maroon flex items-center justify-center shrink-0 font-serif font-bold text-lg group-hover:bg-maroon group-hover:text-cream transition-colors">5</div>
+                            <div>
+                                <h3 class="font-serif text-lg font-bold text-maroon-dark mb-1.5">Digital &amp; Public Presence</h3>
+                                <p class="text-sm text-charcoal-muted leading-relaxed">Meningkatkan branding, profesionalitas komunikasi, publikasi, dan eksistensi digital Lirik Sekitar.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- IX. Prinsip Pelaksanaan Batch 5 -->
+            <div class="print-card bg-cream-50 rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                <div class="flex items-center gap-3 mb-2">
+                    <span class="px-2.5 py-1 rounded-md bg-gold-soft text-gold-dark text-xs font-bold tracking-widest uppercase">IX</span>
+                    <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Prinsip Pelaksanaan Batch 5</h2>
+                </div>
+                <p class="text-sm text-charcoal-muted mb-6">Dalam menjalankan seluruh agenda organisasi, terdapat beberapa prinsip yang perlu dijaga bersama:</p>
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 01</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">Sustainability Over Activity</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Lebih mengutamakan program yang memiliki keberlanjutan daripada sekadar memperbanyak kegiatan.</p></div>
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 02</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">Collaboration Over Competition</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membangun hubungan dan kolaborasi dengan komunitas lain tanpa kehilangan identitas organisasi.</p></div>
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 03</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">People Before Programs</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Menempatkan kualitas, perkembangan, dan kesejahteraan anggota sebagai bagian penting dari keberhasilan organisasi.</p></div>
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 04</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">Accountability &amp; Transparency</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Menjaga transparansi keuangan, tanggung jawab pekerjaan, serta keterbukaan dalam pengambilan keputusan.</p></div>
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 05</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">Impact Over Recognition</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Mengutamakan manfaat nyata bagi masyarakat daripada sekadar pencapaian popularitas atau pengakuan.</p></div>
+                    <div class="bg-white p-5 rounded-xl border border-cream-300"><div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">Prinsip 06</div><h3 class="font-serif font-bold text-maroon-dark text-base mb-1.5">Continuity Through Documentation</h3><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membangun budaya dokumentasi, evaluasi, dan transfer pengetahuan agar setiap program dapat dilanjutkan oleh kepengurusan berikutnya.</p></div>
+                </div>
+            </div>
+
+            <!-- X. Penutup -->
+            <div class="print-card bg-maroon-dark text-cream rounded-2xl p-6 sm:p-10 shadow-editorial border border-gold/30 relative overflow-hidden">
+                <div class="absolute right-6 bottom-4 font-serif text-7xl sm:text-8xl text-gold/10 select-none pointer-events-none">“</div>
+                <div class="relative z-10 max-w-4xl space-y-4">
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="px-2.5 py-1 rounded-md bg-gold/20 text-gold-light text-xs font-bold tracking-widest uppercase">X</span>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-cream">Penutup</h2>
+                    </div>
+                    <p class="text-sm sm:text-base text-cream-200 leading-relaxed">Batch 5 bukan hanya tentang menjalankan program kerja selama enam bulan, tetapi tentang membangun fondasi bagi perjalanan Lirik Sekitar ke depannya.</p>
+                    <p class="text-sm sm:text-base text-cream-200 leading-relaxed">Periode ini menjadi kesempatan untuk memperkuat internal organisasi, mengembangkan kemandirian finansial, memperluas jejaring kolaborasi, serta meningkatkan kontribusi sosial dan kebudayaan.</p>
+                    <p class="text-sm sm:text-base text-cream-200 leading-relaxed">Melalui <strong class="text-gold-light">sekitART.club</strong>, Lirik Sekitar mulai membangun kemandirian usaha. Melalui <strong class="text-gold-light">BCSF</strong>, Lirik Sekitar berupaya mempertemukan lebih banyak komunitas dalam satu ekosistem kolaborasi. Melalui pengembangan anggota, setiap individu diberikan ruang untuk tumbuh, berkarya, dan berkontribusi.</p>
+                    <p class="text-sm sm:text-base text-cream leading-relaxed font-medium">Pada akhirnya, tujuan besar Batch 5 bukan hanya menjadikan Lirik Sekitar sebagai organisasi yang lebih besar, tetapi sebagai organisasi yang lebih kuat, terarah, bermanfaat, dan mampu bertahan dalam jangka panjang.</p>
+                    <div class="pt-4 mt-4 border-t border-gold/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <span class="font-serif font-bold text-gold-light tracking-wide text-sm sm:text-base">BUILD THE FOUNDATION, AMPLIFY THE IMPACT.</span>
+                        <span class="font-serif italic text-cream-200 text-sm">Melirik untuk Berkisah dan Berkasih.</span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 2: STRUKTUR & DIVISI -->
+        <section id="panel-divisi" class="tab-panel hidden space-y-6">
+            <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+                <div>
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="px-2.5 py-1 rounded-md bg-maroon-soft text-maroon text-xs font-bold tracking-widest uppercase">III</span>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Struktur dan Fungsi Organisasi</h2>
+                    </div>
+                    <p class="text-sm text-charcoal-muted">Klik setiap divisi untuk membuka rincian program, alur kerja, prinsip, dan output yang diharapkan.</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 no-print">
+                    <div class="relative">
+                        <i data-lucide="search" class="w-4 h-4 text-charcoal-subtle absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input type="text" id="division-search" oninput="renderDivisions()" placeholder="Cari divisi atau program..." class="pl-9 pr-3 py-2 text-xs sm:text-sm bg-white border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/30 focus:border-maroon w-56 sm:w-64">
+                    </div>
+                    <button onclick="toggleAllDivisions(true)" class="px-3 py-2 text-xs font-semibold text-maroon bg-maroon-soft hover:bg-maroon hover:text-cream rounded-xl transition-colors">Buka Semua</button>
+                    <button onclick="toggleAllDivisions(false)" class="px-3 py-2 text-xs font-semibold text-charcoal-muted bg-cream-200 hover:bg-cream-300 rounded-xl transition-colors">Tutup Semua</button>
+                </div>
+            </div>
+            <div id="divisions-container" class="space-y-4"></div>
+        </section>
+
+        <!-- TAB 3: ROADMAP 6 BULAN -->
+        <section id="panel-roadmap" class="tab-panel hidden space-y-6">
+            <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div>
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="px-2.5 py-1 rounded-md bg-maroon-soft text-maroon text-xs font-bold tracking-widest uppercase">VI</span>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Roadmap Pelaksanaan Januari–Juni 2027</h2>
+                    </div>
+                    <p class="text-sm text-charcoal-muted max-w-2xl">Roadmap berikut merupakan rancangan tahapan kerja bersama. Centang agenda yang telah selesai.</p>
+                </div>
+                <div class="bg-white border border-cream-300 rounded-xl px-4 py-2.5 shadow-sm flex items-center gap-3 shrink-0">
+                    <div class="text-right">
+                        <div class="text-[11px] font-semibold text-charcoal-subtle uppercase tracking-wider">Progres Agenda</div>
+                        <div class="text-lg font-serif font-bold text-maroon" id="roadmap-overall-text">0 / 51 (0%)</div>
+                    </div>
+                    <div class="w-12 h-12 rounded-full bg-maroon-soft flex items-center justify-center text-maroon font-bold text-xs" id="roadmap-overall-badge">0%</div>
+                </div>
+            </div>
+            <div class="flex gap-2 overflow-x-auto no-scrollbar pb-1 no-print" id="month-tabs"></div>
+            <div id="roadmap-months-container" class="space-y-6"></div>
+        </section>
+
+        <!-- TAB 4: EKOSISTEM BCSF & YAYASAN -->
+        <section id="panel-ekosistem" class="tab-panel hidden space-y-8">
+            <div class="space-y-6">
+                <!-- Hero / Pengantar Lengkap BCSF -->
+                <div class="print-card relative overflow-hidden bg-gradient-to-br from-maroon-deep via-maroon-dark to-maroon rounded-2xl p-6 sm:p-10 text-cream shadow-editorial-lg border border-gold/40">
+                    <div class="absolute -top-24 -right-24 w-80 h-80 rounded-full border border-maroon-light/25 pointer-events-none"></div>
+                    <div class="absolute -bottom-24 -left-24 w-64 h-64 rounded-full border border-gold/15 pointer-events-none"></div>
+                    <div class="relative z-10 max-w-4xl space-y-4">
+                        <div class="flex flex-wrap items-center gap-2.5">
+                            <span class="px-2.5 py-1 rounded-md bg-gold/20 text-gold-light text-xs font-bold tracking-widest uppercase">IV</span>
+                            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-gold/40 text-gold-light text-xs font-semibold tracking-wide">
+                                Connecting Communities, Creating Collective Impact.
+                            </span>
+                        </div>
+                        <h2 class="font-serif text-2xl sm:text-4xl font-bold text-cream leading-tight">Bandung Community Social Forum (BCSF)</h2>
+                        <div class="space-y-3 text-sm sm:text-base text-cream-200 leading-relaxed">
+                            <p><strong class="text-cream">Bandung Community Social Forum (BCSF)</strong> merupakan inisiatif yang digagas oleh Lirik Sekitar sebagai ruang kolaborasi dan pengembangan ekosistem komunitas di Bandung.</p>
+                            <p>BCSF hadir untuk mempertemukan berbagai komunitas dari latar belakang, bidang, dan gerakan yang berbeda dalam satu ruang bersama untuk saling terhubung, bertukar pengetahuan, mengembangkan kapasitas, dan menciptakan kolaborasi yang memberikan dampak nyata bagi masyarakat.</p>
+                            <p class="border-l-4 border-gold pl-4 py-1 text-cream italic font-serif">Kami percaya bahwa setiap komunitas memiliki cerita, pengalaman, dan potensi yang dapat saling melengkapi. Melalui BCSF, potensi tersebut diharapkan tidak berhenti sebagai gerakan masing-masing, tetapi dapat berkembang menjadi kekuatan kolektif.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 1. Fungsi BCSF bagi Lirik Sekitar -->
+                <div class="print-card bg-white rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="w-8 h-8 rounded-lg bg-maroon text-gold-light flex items-center justify-center font-serif font-bold text-sm">1</span>
+                        <h3 class="font-serif text-xl sm:text-2xl font-bold text-maroon-dark">Fungsi BCSF bagi Lirik Sekitar</h3>
+                    </div>
+                    <p class="text-sm text-charcoal-muted mb-6 max-w-4xl">Bagi Lirik Sekitar, BCSF merupakan langkah untuk memperluas peran organisasi dari komunitas yang menjalankan kegiatan sosial, pendidikan, dan kebudayaan menjadi penggerak ekosistem kolaborasi antarkomunitas. BCSF memiliki beberapa fungsi strategis:</p>
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        <div class="bg-cream-50 p-5 rounded-xl border border-cream-300 hover:border-gold transition-colors">
+                            <div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">A. Memperluas Jejaring Organisasi</div>
+                            <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membuka hubungan dengan berbagai komunitas, organisasi, dan gerakan sosial di Bandung untuk menciptakan jaringan yang lebih luas.</p>
+                        </div>
+                        <div class="bg-cream-50 p-5 rounded-xl border border-cream-300 hover:border-gold transition-colors">
+                            <div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">B. Membangun Ruang Kolaborasi</div>
+                            <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Mempertemukan potensi dan sumber daya antarkomunitas agar dapat menghasilkan program dan gerakan bersama.</p>
+                        </div>
+                        <div class="bg-cream-50 p-5 rounded-xl border border-cream-300 hover:border-gold transition-colors">
+                            <div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">C. Mengembangkan Kapasitas Komunitas</div>
+                            <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Menjadi ruang pertukaran pengetahuan, pengalaman, dan praktik baik dalam pengelolaan serta pengembangan komunitas.</p>
+                        </div>
+                        <div class="bg-cream-50 p-5 rounded-xl border border-cream-300 hover:border-gold transition-colors">
+                            <div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">D. Memperkuat Eksistensi Lirik Sekitar</div>
+                            <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Memperluas kontribusi dan posisi Lirik Sekitar dalam ekosistem komunitas Bandung melalui peran sebagai inisiator dan penghubung kolaborasi.</p>
+                        </div>
+                        <div class="bg-cream-50 p-5 rounded-xl border border-cream-300 hover:border-gold transition-colors md:col-span-2 lg:col-span-2 flex flex-col justify-center">
+                            <div class="text-xs font-bold text-gold-dark uppercase tracking-wider mb-1">E. Menciptakan Keberlanjutan Gerakan</div>
+                            <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Mendorong terbentuknya hubungan antarkomunitas yang tidak hanya berlangsung dalam satu kegiatan, tetapi berkembang menjadi kerja sama jangka panjang.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 2. Peran Lirik Sekitar dalam BCSF -->
+                <div class="print-card bg-white rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="w-8 h-8 rounded-lg bg-maroon text-gold-light flex items-center justify-center font-serif font-bold text-sm">2</span>
+                        <h3 class="font-serif text-xl sm:text-2xl font-bold text-maroon-dark">Peran Lirik Sekitar dalam BCSF</h3>
+                    </div>
+                    <p class="text-sm text-charcoal-muted mb-5 max-w-4xl">Lirik Sekitar merupakan inisiator dan penggagas awal BCSF. Peran ini menjadi bagian dari kontribusi Lirik Sekitar dalam membangun ruang kolaborasi yang dapat dimanfaatkan bersama oleh berbagai komunitas.</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
+                        <div class="bg-maroon-soft/60 p-4 rounded-xl border border-maroon/15">
+                            <div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">Initiator</div>
+                            <p class="text-xs text-charcoal leading-relaxed">Menggagas dan membentuk konsep awal BCSF.</p>
+                        </div>
+                        <div class="bg-maroon-soft/60 p-4 rounded-xl border border-maroon/15">
+                            <div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">Founding Secretariat</div>
+                            <p class="text-xs text-charcoal leading-relaxed">Mengelola sekretariat dan koordinasi awal forum.</p>
+                        </div>
+                        <div class="bg-maroon-soft/60 p-4 rounded-xl border border-maroon/15">
+                            <div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">Network Builder</div>
+                            <p class="text-xs text-charcoal leading-relaxed">Menghubungkan komunitas serta membuka peluang keanggotaan.</p>
+                        </div>
+                        <div class="bg-maroon-soft/60 p-4 rounded-xl border border-maroon/15">
+                            <div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">Facilitator</div>
+                            <p class="text-xs text-charcoal leading-relaxed">Memfasilitasi pertemuan, diskusi, dan kolaborasi antarkomunitas.</p>
+                        </div>
+                        <div class="bg-maroon-soft/60 p-4 rounded-xl border border-maroon/15">
+                            <div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">Ecosystem Developer</div>
+                            <p class="text-xs text-charcoal leading-relaxed">Mendorong pertumbuhan dan keberlanjutan ekosistem BCSF.</p>
+                        </div>
+                    </div>
+                    <div class="bg-gold-soft/60 border-l-4 border-gold p-4 rounded-r-xl text-xs sm:text-sm text-charcoal leading-relaxed space-y-2">
+                        <p>Meskipun diinisiasi oleh Lirik Sekitar, BCSF dikembangkan dengan <strong>prinsip partisipatif</strong>. Setiap komunitas anggota memiliki kesempatan untuk terlibat dalam perencanaan, pengambilan keputusan, dan pelaksanaan program.</p>
+                        <p class="font-medium text-maroon-dark">Dengan demikian, BCSF bukan menjadi ruang yang dimiliki dan dikendalikan oleh satu komunitas, melainkan ruang bersama yang dibangun dan dikembangkan secara kolektif.</p>
+                    </div>
+                </div>
+
+                <!-- 3. Target Pengembangan BCSF -->
+                <div class="print-card bg-white rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                    <div class="flex items-center gap-3 mb-2">
+                        <span class="w-8 h-8 rounded-lg bg-maroon text-gold-light flex items-center justify-center font-serif font-bold text-sm">3</span>
+                        <h3 class="font-serif text-xl sm:text-2xl font-bold text-maroon-dark">Target Pengembangan BCSF</h3>
+                    </div>
+                    <p class="text-sm text-charcoal-muted mb-5">Dalam tahap awal pengembangannya, BCSF diarahkan untuk mencapai beberapa target berikut:</p>
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">A. Community Network</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membangun jaringan komunitas lintas bidang di Bandung serta menyusun database komunitas sebagai fondasi ekosistem.</p></div>
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">B. Community Forum</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membentuk forum komunikasi dan koordinasi yang melibatkan delegasi dari setiap komunitas anggota.</p></div>
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">C. Knowledge Sharing</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Menyelenggarakan ruang berbagi pengalaman, pengetahuan, dan praktik baik antarkomunitas.</p></div>
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">D. Collaborative Movement</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Menginisiasi kegiatan sosial, pendidikan, dan kebudayaan yang dikerjakan secara kolaboratif.</p></div>
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">E. Community Empowerment</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Mendorong peningkatan kapasitas komunitas melalui diskusi, pelatihan, pendampingan, dan pertukaran sumber daya.</p></div>
+                        <div class="bg-cream-50 p-4 rounded-xl border border-cream-300"><div class="text-xs font-bold text-maroon uppercase tracking-wider mb-1">F. Sustainable Ecosystem</div><p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed">Membangun sistem keanggotaan, tata kelola, dan kepengurusan partisipatif agar BCSF dapat berkembang secara mandiri dan berkelanjutan.</p></div>
+                    </div>
+                </div>
+
+                <!-- 4. Pilar Gerakan BCSF -->
+                <div class="print-card bg-cream-50 rounded-2xl p-6 sm:p-8 border border-cream-300 shadow-editorial">
+                    <div class="flex items-center gap-3 mb-5">
+                        <span class="w-8 h-8 rounded-lg bg-gold text-maroon-deep flex items-center justify-center font-serif font-bold text-sm">4</span>
+                        <h3 class="font-serif text-xl sm:text-2xl font-bold text-maroon-dark">Pilar Gerakan BCSF</h3>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div class="bg-white p-5 rounded-xl border border-cream-300 shadow-sm text-center">
+                            <div class="inline-flex w-10 h-10 rounded-full bg-maroon-soft text-maroon items-center justify-center mb-3"><i data-lucide="link-2" class="w-5 h-5"></i></div>
+                            <h4 class="font-serif font-bold text-maroon-dark text-lg">CONNECT</h4>
+                            <div class="text-[11px] font-bold text-gold-dark uppercase tracking-wider mb-2">Connecting Communities</div>
+                            <p class="text-xs text-charcoal-muted leading-relaxed">Menghubungkan komunitas dan membuka ruang pertemuan lintas bidang.</p>
+                        </div>
+                        <div class="bg-white p-5 rounded-xl border border-cream-300 shadow-sm text-center">
+                            <div class="inline-flex w-10 h-10 rounded-full bg-gold-soft text-gold-dark items-center justify-center mb-3"><i data-lucide="book-open-check" class="w-5 h-5"></i></div>
+                            <h4 class="font-serif font-bold text-maroon-dark text-lg">LEARN</h4>
+                            <div class="text-[11px] font-bold text-gold-dark uppercase tracking-wider mb-2">Sharing Knowledge</div>
+                            <p class="text-xs text-charcoal-muted leading-relaxed">Mendorong pertukaran pengalaman, wawasan, dan pengetahuan.</p>
+                        </div>
+                        <div class="bg-white p-5 rounded-xl border border-cream-300 shadow-sm text-center">
+                            <div class="inline-flex w-10 h-10 rounded-full bg-maroon-soft text-maroon items-center justify-center mb-3"><i data-lucide="handshake" class="w-5 h-5"></i></div>
+                            <h4 class="font-serif font-bold text-maroon-dark text-lg">COLLABORATE</h4>
+                            <div class="text-[11px] font-bold text-gold-dark uppercase tracking-wider mb-2">Creating Together</div>
+                            <p class="text-xs text-charcoal-muted leading-relaxed">Mengembangkan gerakan dan program bersama berdasarkan potensi masing-masing komunitas.</p>
+                        </div>
+                        <div class="bg-white p-5 rounded-xl border border-cream-300 shadow-sm text-center">
+                            <div class="inline-flex w-10 h-10 rounded-full bg-gold-soft text-gold-dark items-center justify-center mb-3"><i data-lucide="trending-up" class="w-5 h-5"></i></div>
+                            <h4 class="font-serif font-bold text-maroon-dark text-lg">EMPOWER</h4>
+                            <div class="text-[11px] font-bold text-gold-dark uppercase tracking-wider mb-2">Growing Together</div>
+                            <p class="text-xs text-charcoal-muted leading-relaxed">Meningkatkan kapasitas komunitas agar semakin kuat, mandiri, dan berdampak.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 5. Arah Jangka Panjang -->
+                <div class="print-card bg-maroon-dark text-cream rounded-2xl p-6 sm:p-8 shadow-editorial border border-gold/30">
+                    <div class="flex items-center gap-3 mb-3">
+                        <span class="w-8 h-8 rounded-lg bg-gold/20 text-gold-light flex items-center justify-center font-serif font-bold text-sm">5</span>
+                        <h3 class="font-serif text-xl sm:text-2xl font-bold text-cream">Arah Jangka Panjang</h3>
+                    </div>
+                    <div class="space-y-3 text-sm sm:text-base text-cream-200 leading-relaxed max-w-4xl">
+                        <p>BCSF diharapkan berkembang menjadi ekosistem kolaborasi komunitas yang inklusif dan berkelanjutan, dimulai dari Bandung dan terbuka untuk menjangkau jaringan yang lebih luas.</p>
+                        <p>Bukan hanya mempertemukan komunitas, tetapi juga membangun hubungan, memperkuat kapasitas, dan menciptakan perubahan melalui gerakan kolektif.</p>
+                    </div>
+                    <div class="mt-5 pt-4 border-t border-gold/30 font-serif italic text-gold-light text-base sm:text-lg font-semibold">
+                        “Because stronger communities create a stronger society.”
+                    </div>
+                </div>
+
+                <!-- Tahapan Pengembangan BCSF -->
+                <div class="print-card bg-white rounded-2xl p-6 border border-cream-300 shadow-editorial">
+                    <h3 class="font-serif text-xl font-bold text-maroon-dark mb-1">Tahapan Pengembangan BCSF</h3>
+                    <p class="text-xs text-charcoal-muted mb-6">Alur bertahap pembentukan ekosistem kolaborasi antarkomunitas di Bandung.</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                        <div class="bg-cream-50 rounded-xl p-4 border border-cream-300"><span class="inline-block px-2 py-0.5 rounded bg-maroon text-gold-light text-[10px] font-bold uppercase mb-2">Tahap 1</span><h4 class="font-serif font-bold text-maroon-dark text-base mb-1">Initiation</h4><p class="text-xs text-charcoal-muted leading-relaxed">Pembentukan identitas, konsep, dan arah forum oleh Lirik Sekitar.</p></div>
+                        <div class="bg-cream-50 rounded-xl p-4 border border-cream-300"><span class="inline-block px-2 py-0.5 rounded bg-maroon text-gold-light text-[10px] font-bold uppercase mb-2">Tahap 2</span><h4 class="font-serif font-bold text-maroon-dark text-base mb-1">Mapping &amp; Networking</h4><p class="text-xs text-charcoal-muted leading-relaxed">Pendataan komunitas dan penjajakan calon anggota.</p></div>
+                        <div class="bg-cream-50 rounded-xl p-4 border border-cream-300"><span class="inline-block px-2 py-0.5 rounded bg-maroon text-gold-light text-[10px] font-bold uppercase mb-2">Tahap 3</span><h4 class="font-serif font-bold text-maroon-dark text-base mb-1">Establishment</h4><p class="text-xs text-charcoal-muted leading-relaxed">Pertemuan awal, forum delegasi, dan kesepakatan bersama.</p></div>
+                        <div class="bg-cream-50 rounded-xl p-4 border border-cream-300"><span class="inline-block px-2 py-0.5 rounded bg-maroon text-gold-light text-[10px] font-bold uppercase mb-2">Tahap 4</span><h4 class="font-serif font-bold text-maroon-dark text-base mb-1">Activation</h4><p class="text-xs text-charcoal-muted leading-relaxed">Gathering, knowledge sharing, dan kegiatan kolaboratif.</p></div>
+                        <div class="bg-gold-soft/60 rounded-xl p-4 border border-gold/50"><span class="inline-block px-2 py-0.5 rounded bg-gold-dark text-white text-[10px] font-bold uppercase mb-2">Tahap 5</span><h4 class="font-serif font-bold text-maroon-dark text-base mb-1">Consolidation</h4><p class="text-xs text-charcoal-muted leading-relaxed">Evaluasi tata kelola dan arah pengembangan berikutnya.</p></div>
+                    </div>
+                </div>
+
+                <!-- Malam Apresiasi Komunitas (Santai & Akrab) -->
+                <div class="print-card bg-gradient-to-br from-maroon-deep via-maroon-dark to-maroon text-cream rounded-2xl p-6 sm:p-8 shadow-editorial-lg border border-gold/40">
+                    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-gold/20 border border-gold/40 text-gold-light text-[11px] font-bold uppercase tracking-wider mb-2"><i data-lucide="award" class="w-3.5 h-3.5"></i> Agenda Penutup Batch 5 • Juni 2027</div>
+                    <h3 class="font-serif text-2xl sm:text-3xl font-bold text-cream">Malam Apresiasi Komunitas (Santai &amp; Akrab)</h3>
+                    <p class="text-xs sm:text-sm text-cream-200 mt-1 max-w-3xl leading-relaxed mb-5">Kumpul santai dan festival kecil penutup Batch 5 yang tidak perlu mewah—cukup hangat, akrab, dan merayakan kebersamaan komunitas-komunitas di <strong>BCSF</strong> bersama <strong>Lirik Sekitar</strong>.</p>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div class="bg-white/10 rounded-xl p-4 border border-cream/20"><div class="text-xs font-bold text-gold-light uppercase mb-2">Kategori Penghargaan</div><ul class="text-xs text-cream-200 space-y-1.5 list-disc list-inside"><li>Komunitas Terfavorit</li><li>Komunitas Teraktif</li><li>Komunitas Terinovatif</li><li>Komunitas Terkolaboratif</li><li>Komunitas Paling Berdampak Sosial</li></ul></div>
+                        <div class="bg-white/10 rounded-xl p-4 border border-cream/20"><div class="text-xs font-bold text-gold-light uppercase mb-2">Rangkaian Acara Sederhana</div><ul class="text-xs text-cream-200 space-y-1.5 list-disc list-inside"><li>Lapak kecil / pameran karya antar-komunitas</li><li>Sudut jajanan &amp; pop-up sekitART.club</li><li>Pentas akustik / baca puisi</li><li>Sesi apresiasi &amp; sertifikat sederhana</li></ul></div>
+                        <div class="bg-white/10 rounded-xl p-4 border border-cream/20"><div class="text-xs font-bold text-gold-light uppercase mb-2">Kolaborasi Lintas Divisi</div><ul class="text-xs text-cream-200 space-y-1.5 list-disc list-inside"><li><strong>Manajemen Acara:</strong> Rundown &amp; QC</li><li><strong>Hubungan &amp; Relasi:</strong> Undangan BCSF</li><li><strong>ELSIS:</strong> Kurasi penampilan santai</li><li><strong>Kreatif &amp; Media:</strong> Dokumentasi</li></ul></div>
+                    </div>
+                </div>
+
+                <!-- Database Komunitas BCSF -->
+                <div class="print-card bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden" id="bcsf-database-section">
+                    <div class="p-6 sm:p-8 border-b border-cream-200 bg-gradient-to-r from-cream-50 to-gold-soft/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                        <div>
+                            <div class="flex items-center gap-2 mb-1.5"><span class="px-2.5 py-0.5 rounded-full bg-maroon text-gold-light text-[10px] font-bold uppercase tracking-wider">Panel Admin BCSF</span></div>
+                            <h3 class="font-serif text-2xl font-bold text-maroon-dark">Database Komunitas Strategis &amp; Anggota BCSF</h3>
+                            <p class="text-xs sm:text-sm text-charcoal-muted mt-1">Kelola daftar komunitas potensial, progres penjajakan, dan komunitas yang resmi bergabung.</p>
+                        </div>
+                        <button onclick="toggleBcsfForm()" class="no-print shrink-0 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-maroon hover:bg-maroon-dark text-cream text-xs sm:text-sm font-semibold shadow-sm transition-colors">
+                            <i data-lucide="plus-circle" class="w-4 h-4 text-gold-light"></i><span>Tambah Komunitas</span>
+                        </button>
+                    </div>
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 p-5 sm:px-8 bg-cream-50/70 border-b border-cream-200">
+                        <div class="bg-white rounded-xl p-4 border border-cream-300"><div class="text-[11px] font-semibold text-charcoal-subtle uppercase">Total Komunitas</div><div class="text-2xl font-serif font-bold text-maroon-dark mt-1" id="bcsf-stat-total">0</div></div>
+                        <div class="bg-white rounded-xl p-4 border border-cream-300"><div class="text-[11px] font-semibold text-charcoal-subtle uppercase">Target Strategis</div><div class="text-2xl font-serif font-bold text-charcoal mt-1" id="bcsf-stat-target">0</div></div>
+                        <div class="bg-white rounded-xl p-4 border border-gold/40"><div class="text-[11px] font-semibold text-gold-dark uppercase">Dalam Penjajakan</div><div class="text-2xl font-serif font-bold text-gold-dark mt-1" id="bcsf-stat-penjajakan">0</div></div>
+                        <div class="bg-maroon-soft/70 rounded-xl p-4 border border-maroon/20"><div class="text-[11px] font-semibold text-maroon uppercase">Resmi Bergabung</div><div class="text-2xl font-serif font-bold text-maroon mt-1" id="bcsf-stat-bergabung">0</div></div>
+                    </div>
+                    <div id="bcsf-form-wrapper" class="hidden no-print border-b border-cream-200 bg-cream-50 p-5 sm:px-8">
+                        <form id="bcsf-community-form" onsubmit="handleAddBcsfCommunity(event)" class="space-y-4">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Nama Komunitas *</label><input type="text" id="bcsf-input-name" required class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"></div>
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Bidang / Kategori *</label><input type="text" id="bcsf-input-category" required class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"></div>
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Nama PIC *</label><input type="text" id="bcsf-input-pic" required class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"></div>
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Kontak *</label><input type="text" id="bcsf-input-contact" required class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"></div>
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Status *</label><select id="bcsf-input-status" class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"><option value="Target Strategis">Target Strategis</option><option value="Dalam Penjajakan">Dalam Penjajakan</option><option value="Bergabung">Bergabung</option></select></div>
+                                <div><label class="block text-xs font-semibold text-charcoal-muted mb-1">Catatan</label><input type="text" id="bcsf-input-notes" class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl"></div>
+                            </div>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleBcsfForm(false)" class="px-4 py-2 text-xs font-medium bg-cream-200 rounded-xl">Batal</button>
+                                <button type="submit" class="px-5 py-2 text-xs font-semibold text-cream bg-maroon rounded-xl">Simpan Komunitas</button>
+                            </div>
+                        </form>
+                    </div>
+                    <div class="p-4 sm:px-8 border-b border-cream-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 no-print">
+                        <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+                            <button onclick="setBcsfFilter('Semua')" data-bcsf-filter="Semua" class="bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Semua</button>
+                            <button onclick="setBcsfFilter('Target Strategis')" data-bcsf-filter="Target Strategis" class="bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Target Strategis</button>
+                            <button onclick="setBcsfFilter('Dalam Penjajakan')" data-bcsf-filter="Dalam Penjajakan" class="bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Penjajakan</button>
+                            <button onclick="setBcsfFilter('Bergabung')" data-bcsf-filter="Bergabung" class="bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Bergabung</button>
+                        </div>
+                        <input type="text" id="bcsf-search-input" oninput="renderBcsfTable()" placeholder="Cari nama komunitas..." class="w-full lg:w-64 px-3.5 py-2 text-xs bg-cream-50 border border-cream-300 rounded-xl">
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left border-collapse">
+                            <thead>
+                                <tr class="bg-cream-200/70 text-[11px] font-bold uppercase tracking-wider text-charcoal-muted border-b border-cream-300">
+                                    <th class="py-3 px-5">Nama Komunitas &amp; Bidang</th>
+                                    <th class="py-3 px-4">PIC &amp; Kontak</th>
+                                    <th class="py-3 px-4">Catatan / Kolaborasi</th>
+                                    <th class="py-3 px-4 w-44">Status</th>
+                                    <th class="py-3 px-5 w-16 text-center no-print">Aksi</th>
+                                </tr>
+                            </thead>
+                            <tbody id="bcsf-table-body" class="divide-y divide-cream-200 text-sm"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 5: KPI -->
+        <section id="panel-kpi" class="tab-panel hidden space-y-6">
+            <div class="print-card bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden">
+                <div class="p-6 sm:p-8 border-b border-cream-200 bg-gradient-to-r from-cream-50 to-gold-soft/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1.5"><span class="px-2.5 py-0.5 rounded-full bg-maroon text-gold-light text-[10px] font-bold uppercase tracking-wider">VII</span><span class="text-xs font-semibold text-charcoal-subtle">Indikator Keberhasilan Batch 5</span></div>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Target, KPI &amp; Evaluasi</h2>
+                        <p class="text-xs sm:text-sm text-charcoal-muted mt-1">Pantau 15 indikator keberhasilan utama periode Januari–Juni 2027.</p>
+                    </div>
+                    <div class="bg-white border border-cream-300 rounded-xl px-5 py-3 shadow-sm text-right shrink-0">
+                        <span class="block text-[11px] font-semibold text-charcoal-subtle uppercase tracking-wider">KPI Tercapai</span>
+                        <span id="kpi-summary-text" class="text-2xl font-serif font-bold text-maroon">0 / 15</span>
+                    </div>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left border-collapse">
+                        <thead>
+                            <tr class="bg-cream-200/70 text-[11px] font-bold uppercase tracking-wider text-charcoal-muted border-b border-cream-300">
+                                <th class="py-3 px-5 w-14 text-center">No</th>
+                                <th class="py-3 px-4 w-56">Bidang</th>
+                                <th class="py-3 px-4">Indikator Target Batch 5</th>
+                                <th class="py-3 px-5 w-44 text-right">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="kpi-table-body" class="divide-y divide-cream-200 text-sm"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 6: LIRIK JOURNAL (24) -->
+        <section id="panel-journal" class="tab-panel hidden space-y-6">
+            <div class="print-card bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden">
+                <div class="p-6 sm:p-8 border-b border-cream-200 bg-gradient-to-r from-cream-50 to-gold-soft/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1.5"><span class="px-2.5 py-0.5 rounded-full bg-maroon text-gold-light text-[10px] font-bold uppercase tracking-wider">Kreatif &amp; Media</span><span class="text-xs font-semibold text-charcoal-subtle">Jadwal Bergilir 1 Minggu 1 Artikel</span></div>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Ceklis Artikel Lirik Journal</h2>
+                        <p class="text-xs sm:text-sm text-charcoal-muted mt-1">Target minimal <strong>24 artikel</strong> selama Januari–Juni 2027.</p>
+                    </div>
+                    <div class="bg-white border border-cream-300 rounded-xl px-5 py-3 shadow-sm text-right shrink-0">
+                        <span class="block text-[11px] font-semibold text-charcoal-subtle uppercase tracking-wider">Artikel Terbit</span>
+                        <span id="journal-progress-text" class="text-2xl font-serif font-bold text-maroon">0 / 24</span>
+                        <div class="w-32 bg-cream-200 rounded-full h-1.5 mt-1.5 overflow-hidden"><div id="journal-progress-bar" class="progress-fill h-full bg-maroon rounded-full" style="width: 0%"></div></div>
+                    </div>
+                </div>
+                <div class="p-4 sm:px-8 border-b border-cream-200 bg-cream-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
+                    <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+                        <button onclick="setJournalFilter('semua')" data-jfilter="semua" class="journal-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Semua (24)</button>
+                        <button onclick="setJournalFilter('belum')" data-jfilter="belum" class="journal-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Belum Terbit</button>
+                        <button onclick="setJournalFilter('selesai')" data-jfilter="selesai" class="journal-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">✓ Selesai</button>
+                    </div>
+                    <select id="journal-div-filter" onchange="renderJournalChecklist()" class="text-xs font-semibold px-3 py-2 bg-white border border-cream-300 rounded-xl outline-none cursor-pointer"><option value="all">Semua Divisi</option></select>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left border-collapse">
+                        <thead>
+                            <tr class="bg-cream-200/70 text-[11px] font-bold uppercase tracking-wider text-charcoal-muted border-b border-cream-300">
+                                <th class="py-3 px-4 w-12 text-center">Cek</th>
+                                <th class="py-3 px-4 w-36">Minggu / Bulan</th>
+                                <th class="py-3 px-4 w-64">Divisi Bertugas</th>
+                                <th class="py-3 px-4">Judul / Topik Artikel</th>
+                                <th class="py-3 px-4 w-28 text-center">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="journal-table-body" class="divide-y divide-cream-200 text-sm"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 7: PESAN (WORKSPACE 2 KOLOM) -->
+        <section id="panel-pesan" class="tab-panel hidden">
+            <div class="bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden grid grid-cols-1 md:grid-cols-12 min-h-[560px]">
+                <aside class="md:col-span-4 lg:col-span-3 border-b md:border-b-0 md:border-r border-cream-200 bg-cream-50/70 p-4 flex flex-col gap-3">
+                    <div>
+                        <h3 class="font-serif font-bold text-maroon-dark text-lg">Ruang Pesan</h3>
+                        <p id="chat-sync-status" class="text-[11px] text-charcoal-subtle mt-0.5">Menghubungkan...</p>
+                    </div>
+                    <div class="space-y-1" id="chat-channels-list"></div>
+                    <div class="mt-auto pt-3 border-t border-cream-200 space-y-2">
+                        <input type="text" id="chat-sender-name" oninput="saveChatProfile()" placeholder="Nama kamu..." class="w-full px-3 py-1.5 text-xs bg-white border border-cream-300 rounded-lg focus:outline-none focus:border-maroon">
+                        <select id="chat-sender-division" onchange="saveChatProfile()" class="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-cream-300 rounded-lg focus:outline-none focus:border-maroon">
+                            <option value="Pengurus Inti">Pengurus Inti</option>
+                            <option value="Kewirausahaan, Inventaris & Logistik">Kewirausahaan &amp; Logistik</option>
+                            <option value="Hubungan & Relasi">Hubungan &amp; Relasi</option>
+                            <option value="Pengembangan & Pemberdayaan">Pengembangan &amp; Pemberdayaan</option>
+                            <option value="ELSIS">ELSIS</option>
+                            <option value="Manajemen Acara">Manajemen Acara</option>
+                            <option value="Kreatif & Media">Kreatif &amp; Media</option>
+                        </select>
+                    </div>
+                </aside>
+                <div class="md:col-span-8 lg:col-span-9 flex flex-col">
+                    <div class="px-5 py-3.5 border-b border-cream-200 flex items-center justify-between bg-cream-50">
+                        <div class="font-serif font-bold text-maroon-dark" id="chat-active-channel-title"># umum</div>
+                    </div>
+                    <div id="chat-messages-list" class="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 bg-cream-100/50 max-h-[440px]"></div>
+                    <form onsubmit="handleSendChat(event)" class="p-3 sm:p-4 bg-white border-t border-cream-200 flex items-end gap-2">
+                        <textarea id="chat-input" rows="2" required onkeydown="handleChatKeydown(event)" placeholder="Tulis pesan untuk tim &amp; divisi... (Enter untuk kirim)" class="flex-1 px-3 py-2 text-sm bg-cream-50 border border-cream-300 rounded-xl resize-none focus:outline-none focus:border-maroon"></textarea>
+                        <button type="submit" id="chat-send-btn" class="px-4 py-2.5 rounded-xl bg-maroon hover:bg-maroon-dark text-cream text-xs font-semibold inline-flex items-center gap-1.5 shrink-0">
+                            <i data-lucide="send" class="w-4 h-4 text-gold-light"></i><span>Kirim</span>
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 8: CATATAN (NOTES) -->
+        <section id="panel-catatan" class="tab-panel hidden space-y-6">
+            <div class="print-card bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden">
+                <div class="p-6 sm:p-8 border-b border-cream-200 bg-gradient-to-r from-cream-50 to-gold-soft/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1.5">
+                            <span class="px-2.5 py-0.5 rounded-full bg-maroon text-gold-light text-[10px] font-bold uppercase tracking-wider">Workspace</span>
+                            <span class="text-xs font-semibold text-charcoal-subtle">Tersimpan Otomatis di Browser</span>
+                        </div>
+                        <h2 class="font-serif text-2xl sm:text-3xl font-bold text-maroon-dark">Catatan Tim &amp; Notulensi</h2>
+                        <p class="text-xs sm:text-sm text-charcoal-muted mt-1">Simpan notulensi rapat, ide program, catatan divisi, atau pengingat penting Batch 5.</p>
+                    </div>
+                    <button onclick="toggleNoteForm()" id="btn-toggle-note-form" class="no-print shrink-0 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-maroon hover:bg-maroon-dark text-cream text-xs sm:text-sm font-semibold shadow-sm transition-colors">
+                        <i data-lucide="plus-circle" class="w-4 h-4 text-gold-light"></i>
+                        <span>Catatan Baru</span>
+                    </button>
+                </div>
+
+                <!-- Form Tambah / Edit Catatan -->
+                <div id="note-form-wrapper" class="hidden no-print border-b border-cream-200 bg-cream-50 p-5 sm:px-8">
+                    <form id="note-form" onsubmit="handleSaveNote(event)" class="space-y-4">
+                        <input type="hidden" id="note-edit-id" value="">
+                        <div class="flex items-center justify-between">
+                            <h3 class="font-serif text-lg font-bold text-maroon-dark" id="note-form-title">Tulis Catatan Baru</h3>
+                            <button type="button" onclick="toggleNoteForm(false)" class="text-xs font-medium text-charcoal-subtle hover:text-maroon">Tutup</button>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                            <div class="sm:col-span-2">
+                                <label class="block text-xs font-semibold text-charcoal-muted mb-1">Judul Catatan *</label>
+                                <input type="text" id="note-input-title" required placeholder="Contoh: Hasil Rapat Evaluasi Triwulan 1" class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-charcoal-muted mb-1">Kategori</label>
+                                <select id="note-input-category" class="w-full px-3.5 py-2 text-sm bg-white border border-cream-300 rounded-xl focus:outline-none focus:border-maroon cursor-pointer">
+                                    <option value="Umum">Umum</option>
+                                    <option value="Rapat">Rapat</option>
+                                    <option value="Divisi">Divisi</option>
+                                    <option value="BCSF">BCSF</option>
+                                    <option value="Lirik Journal">Lirik Journal</option>
+                                    <option value="Ide">Ide</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold text-charcoal-muted mb-1">Isi Catatan *</label>
+                            <textarea id="note-input-content" required rows="4" placeholder="Tulis poin-poin penting, tindak lanjut, atau ide di sini..." class="w-full px-3.5 py-2.5 text-sm bg-white border border-cream-300 rounded-xl resize-y focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon"></textarea>
+                        </div>
+                        <div class="flex items-center justify-between gap-3">
+                            <label class="inline-flex items-center gap-2 text-xs font-medium text-charcoal-muted cursor-pointer">
+                                <input type="checkbox" id="note-input-pinned" class="lirik-check">
+                                <span>Sematkan (Pin) di paling atas</span>
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <button type="button" onclick="toggleNoteForm(false)" class="px-4 py-2 text-xs font-medium text-charcoal-muted bg-cream-200 hover:bg-cream-300 rounded-xl">Batal</button>
+                                <button type="submit" class="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-cream bg-maroon hover:bg-maroon-dark rounded-xl shadow-sm">
+                                    <i data-lucide="save" class="w-3.5 h-3.5 text-gold-light"></i>
+                                    <span>Simpan Catatan</span>
+                                </button>
+                            </div>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Filter & Search -->
+                <div class="p-4 sm:px-8 border-b border-cream-200 bg-cream-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3 no-print">
+                    <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+                        <button onclick="setNoteFilter('Semua')" data-nfilter="Semua" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Semua</button>
+                        <button onclick="setNoteFilter('Rapat')" data-nfilter="Rapat" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Rapat</button>
+                        <button onclick="setNoteFilter('Divisi')" data-nfilter="Divisi" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Divisi</button>
+                        <button onclick="setNoteFilter('BCSF')" data-nfilter="BCSF" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">BCSF</button>
+                        <button onclick="setNoteFilter('Lirik Journal')" data-nfilter="Lirik Journal" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Lirik Journal</button>
+                        <button onclick="setNoteFilter('Ide')" data-nfilter="Ide" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Ide</button>
+                        <button onclick="setNoteFilter('Umum')" data-nfilter="Umum" class="note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold">Umum</button>
+                    </div>
+                    <div class="relative w-full lg:w-64">
+                        <i data-lucide="search" class="w-4 h-4 text-charcoal-subtle absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input type="text" id="note-search-input" oninput="renderNotes()" placeholder="Cari judul atau isi catatan..." class="w-full pl-9 pr-3 py-2 text-xs sm:text-sm bg-white border border-cream-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-maroon/25 focus:border-maroon">
+                    </div>
+                </div>
+
+                <!-- Grid Catatan -->
+                <div id="notes-container" class="p-5 sm:p-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 bg-cream-50/40"></div>
+            </div>
+        </section>
+    </main>
+
+    <footer id="app-footer" class="hidden bg-maroon-deep text-cream-200 py-6 mt-12 border-t border-gold/30 no-print">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+            <div class="flex items-center gap-2"><span class="font-serif font-bold text-gold-light text-sm">Lirik Sekitar</span><span class="text-cream/40">•</span><span>Roadmap Organisasi Batch 5 (Jan–Jun 2027)</span></div>
+            <p class="font-serif italic text-cream-300">“Melirik untuk Berkisah dan Berkasih.”</p>
+        </div>
+    </footer>
+
+    <!-- Modal Reset -->
+    <div id="reset-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-maroon-deep/60 backdrop-blur-sm p-4 no-print">
+        <div class="bg-cream-50 rounded-2xl shadow-editorial-lg w-full max-w-sm p-6 border border-cream-300 text-center">
+            <h3 class="font-serif text-xl font-bold text-maroon-dark mb-2">Reset Seluruh Progres?</h3>
+            <p class="text-sm text-charcoal-muted mb-6">Semua centang agenda bulanan, KPI, dan Lirik Journal akan dikembalikan ke awal.</p>
+            <div class="flex items-center gap-3">
+                <button onclick="closeResetModal()" class="flex-1 px-4 py-2.5 text-sm font-medium bg-cream-200 rounded-xl">Batal</button>
+                <button onclick="confirmReset()" class="flex-1 px-4 py-2.5 text-sm font-semibold text-cream bg-maroon rounded-xl">Ya, Reset</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast" class="fixed bottom-5 right-5 z-50 transform translate-y-20 opacity-0 transition-all duration-300 pointer-events-none no-print">
+        <div class="bg-maroon-deep text-cream px-4 py-2.5 rounded-xl shadow-editorial-lg border border-gold/40 flex items-center gap-2 text-xs sm:text-sm font-medium">
+            <i data-lucide="check-circle-2" class="w-4 h-4 text-gold-light"></i>
+            <span id="toast-msg">Progres tersimpan otomatis</span>
+        </div>
+    </div>
+
+    <script>
+        const STORAGE_KEY = 'lirik_sekitar_batch5_progress_v1';
+        const BCSF_STORAGE_KEY = 'lirik_sekitar_bcsf_communities_v1';
+        const JOURNAL_STORAGE_KEY = 'lirik_sekitar_journal_24_v1';
+        const NOTES_STORAGE_KEY = 'lirik_sekitar_notes_v1';
+        const CHAT_PROFILE_KEY = 'lirik_sekitar_chat_profile_v1';
+        const JOURNAL_MONTHS = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni'];
+
+        const CHANNELS = [
+            { id: 'umum', label: 'umum' },
+            { id: 'pengurus-inti', label: 'pengurus-inti' },
+            { id: 'bcsf', label: 'bcsf' },
+            { id: 'lirik-journal', label: 'lirik-journal' },
+            { id: 'acara', label: 'acara' }
+        ];
+
+        const DIVISIONS = [
+            {
+                id: 'div-1',
+                num: '1',
+                name: 'Pengurus Inti',
+                focus: 'Organizational Leadership & Strategic Direction',
+                icon: 'crown',
+                goal: 'Pengurus inti bertanggung jawab terhadap arah organisasi, pengambilan keputusan strategis, koordinasi lintas divisi, dan pengawasan keseluruhan program.',
+                sections: [
+                    {
+                        title: 'Tanggung Jawab Utama',
+                        type: 'list',
+                        items: [
+                            'Menentukan arah dan kebijakan organisasi.',
+                            'Mengawasi pencapaian target setiap divisi.',
+                            'Mengelola administrasi dan tata kelola organisasi.',
+                            'Mengoordinasikan Tim Transformasi Kelembagaan.',
+                            'Memastikan keberlanjutan program dan regenerasi.',
+                            'Mengambil keputusan strategis berdasarkan evaluasi.',
+                            'Menjaga komunikasi dan koordinasi antardivisi.',
+                            'Memastikan setiap program selaras dengan visi dan nilai Lirik Sekitar.'
+                        ]
+                    }
+                ],
+                note: 'Pengurus inti juga menjadi penghubung antara kebutuhan internal organisasi dengan peluang pengembangan eksternal.',
+                outputs: []
+            },
+            {
+                id: 'div-2',
+                num: '2',
+                name: 'Divisi Kewirausahaan, Inventaris & Logistik',
+                focus: 'Business Development & Financial Sustainability',
+                icon: 'briefcase',
+                goal: 'Membangun kemandirian finansial organisasi melalui pengembangan unit usaha, pengelolaan aset, dan sistem keuangan yang tertib.',
+                sections: [
+                    {
+                        title: 'A. sekitART.club (Clothing Brand)',
+                        type: 'text',
+                        text: 'Mengembangkan clothing brand sebagai unit usaha resmi yang lahir dari Lirik Sekitar. sekitART.club mengusung gagasan bahwa setiap orang memiliki cerita dan potensi kreatif yang layak mendapatkan ruang untuk berkembang. Salah satu pendekatan produknya adalah melibatkan individu dengan kemampuan menggambar dan berkarya, termasuk kreator yang ditemui di ruang publik, untuk menghasilkan desain yang kemudian dikembangkan menjadi produk clothing.'
+                    },
+                    {
+                        title: 'Rangkaian Pengembangan sekitART.club (9 Tahap)',
+                        type: 'numbered',
+                        items: [
+                            'Melakukan riset pasar dan menentukan karakter brand.',
+                            'Menentukan konsep koleksi dan jenis produk.',
+                            'Mengidentifikasi serta mengajak kreator untuk berkolaborasi.',
+                            'Memberikan ruang kepada kreator untuk menghasilkan karya.',
+                            'Mendokumentasikan proses kreatif dan cerita di balik karya.',
+                            'Mengembangkan desain menjadi produk clothing.',
+                            'Melakukan produksi, pemasaran, dan distribusi.',
+                            'Menyelenggarakan product launching.',
+                            'Melakukan evaluasi penjualan dan pengembangan koleksi berikutnya.'
+                        ]
+                    },
+                    {
+                        title: 'Prinsip Pengembangan sekitART.club (5 Prinsip)',
+                        type: 'list',
+                        items: [
+                            'Memberikan kompensasi yang layak kepada kreator.',
+                            'Memastikan persetujuan penggunaan karya dan cerita.',
+                            'Mengatur hak penggunaan desain secara jelas.',
+                            'Menghargai identitas serta martabat setiap individu yang terlibat.',
+                            'Menjadikan storytelling sebagai bagian dari identitas brand, bukan eksploitasi cerita personal.'
+                        ]
+                    },
+                    {
+                        title: 'B. Financial Management',
+                        type: 'list',
+                        items: [
+                            'Menyusun sistem pencatatan keuangan organisasi.',
+                            'Mengelola kas dan anggaran kegiatan.',
+                            'Menyusun laporan keuangan bulanan.',
+                            'Melakukan evaluasi pemasukan dan pengeluaran.',
+                            'Mengembangkan strategi pendanaan organisasi.',
+                            'Menyusun perencanaan dana cadangan.',
+                            'Memisahkan pencatatan keuangan organisasi, unit usaha, dan dana sosial atau donasi.'
+                        ]
+                    },
+                    {
+                        title: 'C. Inventory & Logistics',
+                        type: 'list',
+                        items: [
+                            'Melakukan pendataan seluruh aset organisasi.',
+                            'Mengelola peminjaman dan pengembalian inventaris.',
+                            'Menyusun laporan kondisi dan kebutuhan aset.',
+                            'Mengelola kebutuhan logistik kegiatan.',
+                            'Menyusun sistem administrasi inventaris.',
+                            'Melakukan evaluasi penggunaan dan pemeliharaan aset.'
+                        ]
+                    }
+                ],
+                outputs: [
+                    'sekitART.club mulai beroperasi.',
+                    'Produk perdana sekitART.club diluncurkan.',
+                    'Sistem pencatatan keuangan berjalan.',
+                    'Laporan keuangan bulanan tersedia.',
+                    'Database inventaris organisasi tersusun.',
+                    'Tersedianya rencana pengembangan unit usaha berikutnya.'
+                ]
+            },
+            {
+                id: 'div-3',
+                num: '3',
+                name: 'Divisi Hubungan & Relasi',
+                focus: 'Partnership & Community Networking',
+                icon: 'handshake',
+                goal: 'Memperluas jejaring Lirik Sekitar, membangun hubungan strategis, serta menciptakan ekosistem kolaborasi antarkomunitas.',
+                sections: [
+                    {
+                        title: 'A. Bandung Community Social Forum (BCSF)',
+                        type: 'text',
+                        text: 'Menginisiasi sebuah forum kolaborasi lintas komunitas di Bandung yang menjadi ruang bertemu, bertukar pengetahuan, membangun relasi, dan menciptakan gerakan bersama. BCSF merupakan inisiatif Lirik Sekitar yang memiliki identitas dan arah pengembangan independen. Lirik Sekitar menjadi inisiator sekaligus pengelola sekretariat awal, sementara komunitas yang bergabung diberikan ruang untuk berpartisipasi dalam perencanaan, pengambilan keputusan, dan pelaksanaan kegiatan.'
+                    },
+                    {
+                        title: '4 Pilar Pengembangan BCSF',
+                        type: 'numbered',
+                        items: [
+                            'Connect: Menghubungkan komunitas dan membangun jaringan.',
+                            'Learn: Menjadi ruang pertukaran pengetahuan dan pengalaman.',
+                            'Collaborate: Mendorong kolaborasi lintas komunitas.',
+                            'Empower: Meningkatkan kapasitas dan kontribusi komunitas.'
+                        ]
+                    },
+                    {
+                        title: '6 Program BCSF',
+                        type: 'list',
+                        items: [
+                            'Community Database.',
+                            'BCSF Gathering.',
+                            'Community Knowledge Sharing.',
+                            'Collaborative Social Action.',
+                            'Community Study Visit.',
+                            'Community Networking.'
+                        ]
+                    },
+                    {
+                        title: 'B. Community Study Visit',
+                        type: 'list',
+                        items: [
+                            'Melaksanakan studi banding ke komunitas, organisasi, yayasan, atau lembaga.',
+                            'Mempelajari sistem pengelolaan organisasi.',
+                            'Mengidentifikasi praktik baik yang dapat diterapkan di Lirik Sekitar.',
+                            'Membuka peluang kolaborasi dan hubungan jangka panjang.'
+                        ]
+                    },
+                    {
+                        title: 'C. Partnership Development',
+                        type: 'list',
+                        items: [
+                            'Mengembangkan jaringan mitra.',
+                            'Mengelola proposal kerja sama.',
+                            'Membangun relasi dengan lembaga, instansi, perusahaan, dan komunitas.',
+                            'Mengidentifikasi peluang kolaborasi dan sponsorship.',
+                            'Menjaga komunikasi serta keberlanjutan hubungan mitra.'
+                        ]
+                    }
+                ],
+                outputs: [
+                    'BCSF mulai terbentuk dan berjalan.',
+                    'Database komunitas Bandung tersedia.',
+                    'Minimal dua kegiatan networking.',
+                    'Minimal satu kegiatan studi banding.',
+                    'Terbangunnya hubungan dengan mitra strategis.',
+                    'Tersedianya mekanisme komunikasi dan koordinasi komunitas.'
+                ]
+            },
+            {
+                id: 'div-4',
+                num: '4',
+                name: 'Divisi Pengembangan & Pemberdayaan Komunitas',
+                focus: 'Internal & External Community Development',
+                icon: 'users',
+                goal: 'Meningkatkan kualitas anggota sekaligus mendorong pertumbuhan dan kapasitas komunitas melalui pengembangan internal serta pemberdayaan eksternal. Divisi ini dibagi menjadi dua subdivisi yang masing-masing dipimpin oleh satu Wakil Kepala Divisi.',
+                sections: [
+                    {
+                        title: 'A. Subdivisi Pengembangan (Internal SDM — 6 Program)',
+                        type: 'numbered',
+                        items: [
+                            'Member Onboarding — Mengenalkan identitas, nilai, budaya, struktur, dan sistem kerja organisasi kepada anggota baru.',
+                            'Internal Bonding — Membangun kedekatan, rasa memiliki, dan hubungan antaranggota melalui kegiatan internal.',
+                            'Lirik Upgrading — Mengadakan pelatihan dan peningkatan kapasitas anggota sesuai kebutuhan organisasi.',
+                            'Leadership Development — Mengembangkan kemampuan kepemimpinan, komunikasi, kerja sama, dan penyelesaian masalah.',
+                            'Member Check-in — Melakukan pemantauan kondisi, perkembangan, keaktifan, dan keterlibatan anggota secara berkala.',
+                            'Regeneration & Knowledge Transfer — Mempersiapkan regenerasi melalui dokumentasi pekerjaan, transfer pengetahuan, dan pelibatan anggota dalam tanggung jawab organisasi.'
+                        ]
+                    },
+                    {
+                        title: 'B. Subdivisi Pemberdayaan (Eksternal Komunitas — 5 Program)',
+                        type: 'numbered',
+                        items: [
+                            'Community Mapping — Melakukan pemetaan komunitas berdasarkan bidang, wilayah, kebutuhan, potensi, dan aktivitas.',
+                            'Community Research & Assessment — Mengidentifikasi kebutuhan, tantangan, serta potensi pengembangan komunitas.',
+                            'BCSF Knowledge Sharing — Mengembangkan kegiatan pertukaran pengetahuan dan pengalaman antarkomunitas.',
+                            'Community Empowerment — Mendorong peningkatan kapasitas komunitas melalui pelatihan, pendampingan, dan kegiatan pengembangan.',
+                            'Collaborative Initiative — Menginisiasi kegiatan kolaboratif yang berangkat dari kebutuhan dan potensi komunitas.'
+                        ]
+                    }
+                ],
+                note: 'Catatan Kolaborasi: Subdivisi Pemberdayaan bekerja sama dengan Hubungan & Relasi dalam pengembangan BCSF. Hubungan & Relasi bertanggung jawab pada jejaring, komunikasi, dan kemitraan, sedangkan Pemberdayaan berfokus pada substansi, kajian, kebutuhan, dan pengembangan kapasitas komunitas.',
+                outputs: [
+                    'Database anggota.',
+                    'Program pengembangan kapasitas anggota.',
+                    'Sistem onboarding dan check-in.',
+                    'Pemetaan komunitas.',
+                    'Kajian kebutuhan komunitas.',
+                    'Program pemberdayaan kolaboratif.'
+                ]
+            },
+            {
+                id: 'div-5',
+                num: '5',
+                name: 'Divisi Ekspresi & Identitas (ELSIS)',
+                focus: 'Talent Development & Creative Expression',
+                icon: 'sparkles',
+                goal: 'Menjadi ruang untuk menemukan, mengembangkan, dan mempertemukan potensi individu melalui ekspresi, kreativitas, seni, dan kegiatan kebudayaan.',
+                sections: [
+                    {
+                        title: 'A. Member Potential Mapping',
+                        type: 'list',
+                        items: [
+                            'Mendata bakat dan keterampilan anggota.',
+                            'Mendata anggota yang memiliki usaha.',
+                            'Mendata prestasi dan pencapaian anggota.',
+                            'Mengidentifikasi minat dan potensi yang dapat dikembangkan.',
+                            'Melakukan pembaruan data potensi anggota secara berkala.'
+                        ]
+                    },
+                    {
+                        title: 'B. Pojok Bakat (Alur Program 6 Langkah)',
+                        type: 'numbered',
+                        items: [
+                            'Mengidentifikasi anggota dengan potensi tertentu.',
+                            'Melakukan seleksi berdasarkan minat dan kesiapan.',
+                            'Melakukan wawancara dan dokumentasi.',
+                            'Mengembangkan cerita dan profil anggota.',
+                            'Berkolaborasi dengan Kreatif & Media untuk produksi konten.',
+                            'Mempublikasikan karya dan cerita anggota.'
+                        ]
+                    },
+                    {
+                        title: 'C. Ruang Ekspresi',
+                        type: 'list',
+                        items: [
+                            'Mengembangkan kegiatan penampilan bakat.',
+                            'Menghadirkan pertunjukan seni dan budaya.',
+                            'Mengadakan workshop kreatif.',
+                            'Mengembangkan kegiatan ekspresi bersama masyarakat.',
+                            'Menghadirkan penampilan anggota dalam kegiatan sosial, termasuk kegiatan bersama anak-anak panti asuhan.'
+                        ]
+                    },
+                    {
+                        title: 'D. Lirik Talent Network',
+                        type: 'list',
+                        items: [
+                            'Menghubungkan anggota dengan peluang eksternal.',
+                            'Merekomendasikan anggota untuk kebutuhan event dan kolaborasi.',
+                            'Memfasilitasi pengembangan potensi anggota.',
+                            'Mengembangkan jaringan talenta internal Lirik Sekitar.'
+                        ]
+                    }
+                ],
+                outputs: [
+                    'Database potensi anggota.',
+                    'Konten Pojok Bakat.',
+                    'Kegiatan Ruang Ekspresi.',
+                    'Jaringan talent internal.',
+                    'Terbukanya peluang penampilan dan kolaborasi bagi anggota.'
+                ]
+            },
+            {
+                id: 'div-6',
+                num: '6',
+                name: 'Divisi Manajemen Acara',
+                focus: 'Event Management & Program Monitoring',
+                icon: 'calendar-check-2',
+                goal: 'Memastikan setiap program organisasi berjalan secara terencana, terkoordinasi, dan sesuai standar pelaksanaan kegiatan.',
+                sections: [
+                    {
+                        title: 'A. Monthly Community Activity',
+                        type: 'list',
+                        items: [
+                            'Kunjungan panti asuhan.',
+                            'Kegiatan sosial masyarakat.',
+                            'Aktivitas literasi dan edukasi.',
+                            'Diskusi kepemudaan.',
+                            'Kegiatan kebudayaan.',
+                            'Kolaborasi dengan komunitas.',
+                            'Internal gathering.'
+                        ]
+                    },
+                    {
+                        title: 'B. Program Monitoring',
+                        type: 'list',
+                        items: [
+                            'Memantau timeline setiap program divisi.',
+                            'Memastikan kesiapan pelaksanaan kegiatan.',
+                            'Memantau progres program berdasarkan rencana kerja.',
+                            'Mengidentifikasi hambatan dan kebutuhan bantuan.',
+                            'Mengingatkan PIC terhadap target dan tenggat waktu.'
+                        ]
+                    },
+                    {
+                        title: 'C. Event Quality Control',
+                        type: 'list',
+                        items: [
+                            'Menyusun standar operasional kegiatan.',
+                            'Memeriksa kesiapan teknis dan logistik.',
+                            'Memastikan kebutuhan setiap program terpenuhi.',
+                            'Membantu koordinasi lintas divisi.',
+                            'Memastikan pelaksanaan sesuai rencana dan standar keamanan.'
+                        ]
+                    },
+                    {
+                        title: 'D. Event Evaluation',
+                        type: 'list',
+                        items: [
+                            'Mengumpulkan laporan kegiatan.',
+                            'Melakukan evaluasi pelaksanaan.',
+                            'Mengidentifikasi hal yang perlu diperbaiki.',
+                            'Menyusun rekomendasi untuk kegiatan berikutnya.'
+                        ]
+                    },
+                    {
+                        title: 'Alur Monitoring Program Lintas Divisi (7 Langkah)',
+                        type: 'numbered',
+                        items: [
+                            'Divisi mengajukan konsep kegiatan, tujuan, timeline, kebutuhan anggaran, dan PIC.',
+                            'Manajemen Acara meninjau kesiapan teknis, jadwal, dan kebutuhan pelaksanaan.',
+                            'Kewirausahaan, Inventaris & Logistik meninjau kebutuhan anggaran dan aset.',
+                            'Hubungan & Relasi membantu kebutuhan mitra jika diperlukan.',
+                            'Kreatif & Media mengoordinasikan kebutuhan publikasi dan dokumentasi.',
+                            'Divisi pelaksana menjalankan program dengan dukungan pihak terkait.',
+                            'Manajemen Acara mengoordinasikan evaluasi dan laporan kegiatan.'
+                        ]
+                    }
+                ],
+                note: 'Manajemen Acara bertindak sebagai pengawas kesiapan dan pelaksanaan, bukan mengambil alih kewenangan divisi dalam menentukan substansi program.',
+                outputs: [
+                    'Agenda bulanan berjalan.',
+                    'Sistem pengajuan dan monitoring program.',
+                    'Standar pelaksanaan kegiatan.',
+                    'Laporan evaluasi kegiatan.',
+                    'Peningkatan kualitas pelaksanaan program.'
+                ]
+            },
+            {
+                id: 'div-7',
+                num: '7',
+                name: 'Divisi Kreatif & Media',
+                focus: 'Branding, Digital Communication & Media Development',
+                icon: 'palette',
+                goal: 'Memperkuat identitas, citra, dan eksistensi Lirik Sekitar melalui pengembangan media, publikasi, dan komunikasi digital.',
+                sections: [
+                    {
+                        title: 'A. Brand Development',
+                        type: 'list',
+                        items: [
+                            'Mengembangkan identitas visual.',
+                            'Menjaga konsistensi branding.',
+                            'Mengembangkan strategi komunikasi organisasi.',
+                            'Menyusun pedoman penggunaan identitas visual.',
+                            'Meningkatkan kualitas materi komunikasi publik.'
+                        ]
+                    },
+                    {
+                        title: 'B. Digital Media Management',
+                        type: 'list',
+                        items: [
+                            'Mengelola media sosial organisasi.',
+                            'Mengembangkan website liriksekitar.id.',
+                            'Mengelola dokumentasi dan arsip digital.',
+                            'Mengembangkan strategi publikasi.',
+                            'Memperbarui informasi dan profil organisasi.',
+                            'Mengembangkan website sebagai pusat informasi dan publikasi kegiatan.'
+                        ]
+                    },
+                    {
+                        title: 'C. Lirik Journal (Target minimal 24 artikel / 6 bulan)',
+                        type: 'list',
+                        items: [
+                            'Setiap divisi mendapatkan giliran menulis artikel.',
+                            'Penulisan dilakukan secara bergilir setiap minggu.',
+                            'Tema artikel disesuaikan dengan bidang dan aktivitas divisi.',
+                            'Divisi yang bertugas bertanggung jawab menyiapkan ide dan naskah.',
+                            'Kreatif & Media bertanggung jawab melakukan penyuntingan, desain, dan publikasi.',
+                            'Artikel dapat berupa cerita kegiatan, opini, edukasi, pengalaman, maupun hasil kajian.',
+                            'Target awal: minimal 24 artikel selama enam bulan, dengan tetap mempertimbangkan kapasitas anggota dan kualitas tulisan.'
+                        ]
+                    },
+                    {
+                        title: 'D. Member Personal Branding',
+                        type: 'list',
+                        items: [
+                            'Mengadakan pelatihan personal branding.',
+                            'Mengembangkan kemampuan storytelling.',
+                            'Mengadakan pelatihan komunikasi dan portofolio.',
+                            'Mengembangkan ruang publikasi karya anggota.',
+                            'Berkolaborasi dengan ELSIS untuk memperkenalkan potensi anggota.'
+                        ]
+                    },
+                    {
+                        title: 'E. Content Collaboration',
+                        type: 'list',
+                        items: [
+                            'Mendukung publikasi sekitART.club.',
+                            'Mengelola dokumentasi BCSF.',
+                            'Memproduksi konten Pojok Bakat.',
+                            'Mendokumentasikan program sosial dan kegiatan organisasi.',
+                            'Mengembangkan storytelling untuk memperkuat citra Lirik Sekitar.'
+                        ]
+                    }
+                ],
+                outputs: [
+                    'Website aktif dan diperbarui.',
+                    'Minimal 24 artikel selama enam bulan.',
+                    'Kalender konten.',
+                    'Dokumentasi dan arsip digital.',
+                    'Peningkatan kualitas branding organisasi.',
+                    'Peningkatan eksistensi dan profesionalitas komunikasi publik.'
+                ]
+            }
+        ];
+
+        const ROADMAP_MONTHS = [
+            { id: 'jan', label: 'Januari', theme: 'FOUNDATION & ORGANIZATIONAL MAPPING', focus: 'Membangun fondasi dan memetakan kebutuhan organisasi.', target: 'Seluruh divisi memiliki rencana kerja yang jelas.', agendas: ['Penyusunan rencana kerja setiap divisi.', 'Penetapan PIC dan pembagian tanggung jawab.', 'Pendataan ulang anggota dan potensi anggota.', 'Evaluasi sistem administrasi dan keuangan.', 'Pendataan aset organisasi.', 'Riset awal sekitART.club.', 'Pemetaan komunitas potensial untuk BCSF.', 'Audit website dan media sosial.', 'Pembentukan Tim Transformasi Kelembagaan.'] },
+            { id: 'feb', label: 'Februari', theme: 'SYSTEM DEVELOPMENT', focus: 'Menyusun sistem dan memulai pengembangan program.', target: 'Sistem dasar organisasi mulai berjalan.', agendas: ['Pengembangan identitas dan konsep sekitART.club.', 'Penyusunan sistem keuangan dan inventaris.', 'Pengembangan database komunitas.', 'Penyusunan konsep dan tata kelola awal BCSF.', 'Pelaksanaan onboarding dan internal bonding.', 'Pelaksanaan program Pojok Bakat pertama.', 'Pengembangan website liriksekitar.id.', 'Penyusunan kalender editorial Lirik Journal.', 'Pengumpulan dokumen awal transformasi kelembagaan.'] },
+            { id: 'mar', label: 'Maret', theme: 'ACTIVATION & FIRST MOVEMENT', focus: 'Mengaktifkan program dan mulai memperlihatkan hasil.', target: 'Program utama mulai berjalan dan kolaborasi mulai terbentuk.', agendas: ['Pengembangan sampel produk sekitART.club.', 'Pelaksanaan BCSF Gathering pertama.', 'Pengembangan community mapping.', 'Pelaksanaan kegiatan Ruang Ekspresi.', 'Pelaksanaan agenda sosial bulanan.', 'Pelaksanaan Lirik Upgrading.', 'Publikasi artikel Lirik Journal secara rutin.', 'Evaluasi triwulan pertama.'] },
+            { id: 'apr', label: 'April', theme: 'EXPANSION & COLLABORATION', focus: 'Memperluas jejaring dan meningkatkan kapasitas.', target: 'Jejaring semakin berkembang dan unit usaha siap diluncurkan.', agendas: ['Pengembangan dan persiapan produksi sekitART.club.', 'Pelaksanaan Community Study Visit.', 'Pelaksanaan BCSF Knowledge Sharing.', 'Pengembangan program pemberdayaan komunitas.', 'Pelaksanaan pelatihan personal branding.', 'Pengembangan kemitraan strategis.', 'Penguatan sistem dokumentasi dan publikasi.', 'Penyusunan lanjutan dokumen transformasi kelembagaan.'] },
+            { id: 'mei', label: 'Mei', theme: 'PUBLIC ENGAGEMENT & IMPLEMENTATION', focus: 'Memperluas dampak dan memperkuat eksistensi publik.', target: 'Hasil pengembangan mulai terlihat oleh publik.', agendas: ['Peluncuran awal sekitART.club.', 'Pelaksanaan BCSF Collaborative Action.', 'Pengembangan program Pojok Bakat.', 'Pelaksanaan kegiatan sosial dan kebudayaan.', 'Pengembangan peluang kerja sama.', 'Evaluasi keuangan dan aset.', 'Evaluasi kinerja seluruh divisi.', 'Peninjauan kesiapan kelembagaan.'] },
+            { id: 'jun', label: 'Juni', theme: 'CONSOLIDATION & SUSTAINABILITY', focus: 'Mengevaluasi, merapikan, dan mempersiapkan keberlanjutan.', target: 'Sistem organisasi tertata dan siap untuk Batch berikutnya.', agendas: ['Evaluasi unit usaha sekitART.club.', 'Evaluasi perkembangan BCSF.', 'Evaluasi program dan kinerja seluruh divisi.', 'Penyusunan laporan keuangan dan inventaris.', 'Penyelesaian dokumen persiapan yayasan.', 'Penyusunan rekomendasi kelembagaan.', 'Dokumentasi sistem dan pengetahuan organisasi.', 'Penyusunan rekomendasi untuk Batch berikutnya.', 'Penyelenggaraan Malam Apresiasi Komunitas (Santai & Akrab).'] }
+        ];
+
+        const KPI_ITEMS = [
+            { id: 'kpi-1', field: 'Kelembagaan', target: 'Dokumen dan sistem persiapan yayasan tersusun' },
+            { id: 'kpi-2', field: 'Keuangan', target: 'Enam laporan keuangan bulanan' },
+            { id: 'kpi-3', field: 'Unit Usaha', target: 'Satu unit usaha aktif dan satu produk perdana sekitART.club' },
+            { id: 'kpi-4', field: 'Inventaris', target: 'Database aset dan sistem peminjaman' },
+            { id: 'kpi-5', field: 'BCSF', target: 'Forum awal terbentuk dan mulai berjalan' },
+            { id: 'kpi-6', field: 'Networking', target: 'Minimal dua kegiatan networking' },
+            { id: 'kpi-7', field: 'Study Visit', target: 'Minimal satu kunjungan studi banding' },
+            { id: 'kpi-8', field: 'Pemberdayaan', target: 'Minimal satu kegiatan kolaboratif' },
+            { id: 'kpi-9', field: 'Pengembangan Anggota', target: 'Minimal tiga kegiatan peningkatan kapasitas' },
+            { id: 'kpi-10', field: 'ELSIS', target: 'Minimal enam konten Pojok Bakat' },
+            { id: 'kpi-11', field: 'Agenda Sosial', target: 'Enam agenda bulanan terlaksana' },
+            { id: 'kpi-12', field: 'Website', target: 'Website aktif dan diperbarui' },
+            { id: 'kpi-13', field: 'Lirik Journal', target: 'Minimal 24 artikel' },
+            { id: 'kpi-14', field: 'Media', target: 'Kalender konten dan arsip dokumentasi tersedia' },
+            { id: 'kpi-15', field: 'Malam Apresiasi', target: 'Satu Malam Apresiasi Komunitas terlaksana' }
+        ];
+
+        const DEFAULT_BCSF_COMMUNITIES = [
+            { id: 'bcsf-1', name: 'Lirik Baca Bandung', category: 'Literasi & Pendidikan', pic: 'Nadia Larasati', contact: '@lirikbaca.bdg / 0812-2345-6789', status: 'Bergabung', notes: 'Siap menjadi co-host BCSF Knowledge Sharing & pojok literasi bulanan.' },
+            { id: 'bcsf-2', name: 'Kolektif Ruang Sketsa', category: 'Seni, Desain & Kreativitas', pic: 'Dimas Arya', contact: '@ruangsketsa.bdg / 0857-9876-5432', status: 'Dalam Penjajakan', notes: 'Potensi kolaborasi kreator untuk koleksi perdana sekitART.club.' },
+            { id: 'bcsf-3', name: 'Gerakan Hijau Cikapundung', category: 'Lingkungan & Sosial', pic: 'Fajar Nugraha', contact: '@hijaucikapundung / 0813-4567-8901', status: 'Target Strategis', notes: 'Rencana penjajakan untuk Collaborative Social Action bulan Mei 2027.' }
+        ];
+
+        const DEFAULT_NOTES = [
+            {
+                id: 'note-1',
+                title: 'Pengingat Kick-off Batch 5',
+                category: 'Rapat',
+                content: 'Pastikan seluruh 7 divisi sudah menetapkan PIC program utama dan jadwal artikel bergilir Lirik Journal sebelum akhir Januari 2027.',
+                pinned: true,
+                updatedAt: Date.now()
+            }
+        ];
+
+        let state = {
+            agendaChecked: {}, kpiStatus: {}, openDivisions: { 'div-1': true, 'div-2': true },
+            activeTab: 'beranda', activeMonth: 'jan', activeChannel: 'umum',
+            bcsfCommunities: [], bcsfFilter: 'Semua', journalItems: [], journalFilter: 'semua',
+            notes: [], noteFilter: 'Semua'
+        };
+
+        function escapeHtml(t) { const d = document.createElement('div'); d.textContent = t || ''; return d.innerHTML; }
+        function showToast(msg) { const t = document.getElementById('toast'); document.getElementById('toast-msg').textContent = msg; t.classList.remove('translate-y-20', 'opacity-0'); setTimeout(() => t.classList.add('translate-y-20', 'opacity-0'), 2200); }
+        function buildDefaultJournalItems() { return Array.from({ length: 24 }, (_, i) => ({ week: i + 1, month: JOURNAL_MONTHS[Math.floor(i / 4)], label: `Minggu ${(i % 4) + 1}`, division: DIVISIONS[i % DIVISIONS.length].name, title: '', done: false })); }
+
+        function loadState() {
+            try { const r = localStorage.getItem(STORAGE_KEY); if (r) { const p = JSON.parse(r); state.agendaChecked = p.agendaChecked || {}; state.kpiStatus = p.kpiStatus || {}; } } catch (_) {}
+            try { const b = localStorage.getItem(BCSF_STORAGE_KEY); state.bcsfCommunities = b ? JSON.parse(b) : [...DEFAULT_BCSF_COMMUNITIES]; } catch (_) { state.bcsfCommunities = [...DEFAULT_BCSF_COMMUNITIES]; }
+            try { const j = localStorage.getItem(JOURNAL_STORAGE_KEY); state.journalItems = j ? JSON.parse(j) : buildDefaultJournalItems(); } catch (_) { state.journalItems = buildDefaultJournalItems(); }
+            try { const n = localStorage.getItem(NOTES_STORAGE_KEY); state.notes = n ? JSON.parse(n) : [...DEFAULT_NOTES]; } catch (_) { state.notes = [...DEFAULT_NOTES]; }
+        }
+        function saveState(msg) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ agendaChecked: state.agendaChecked, kpiStatus: state.kpiStatus })); if (msg) showToast(msg); } catch (_) {} }
+        function saveBcsfCommunities(msg) { try { localStorage.setItem(BCSF_STORAGE_KEY, JSON.stringify(state.bcsfCommunities)); if (msg) showToast(msg); } catch (_) {} }
+        function saveJournalItems(msg) { try { localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(state.journalItems)); if (msg) showToast(msg); } catch (_) {} }
+        function saveNotes(msg) { try { localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.notes)); if (msg) showToast(msg); } catch (_) {} }
+
+        function switchTab(tabId) {
+            state.activeTab = tabId;
+            document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+            document.getElementById('panel-' + tabId)?.classList.remove('hidden');
+            document.querySelectorAll('.main-tab-btn').forEach(btn => {
+                const isActive = btn.dataset.tab === tabId;
+                btn.className = isActive
+                    ? 'main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 border-maroon text-maroon bg-maroon-soft/40 transition-all flex items-center gap-2 rounded-t-lg'
+                    : 'main-tab-btn shrink-0 px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 border-transparent text-charcoal-muted hover:text-maroon hover:bg-cream-200/60 transition-all flex items-center gap-2 rounded-t-lg';
+            });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+            lucide.createIcons();
+        }
+
+        function updateAllProgressUI() {
+            const totalAgenda = ROADMAP_MONTHS.reduce((s, m) => s + m.agendas.length, 0);
+            const doneAgenda = ROADMAP_MONTHS.reduce((s, m) => s + m.agendas.filter((_, i) => state.agendaChecked[`${m.id}-${i}`]).length, 0);
+            const doneKpi = KPI_ITEMS.filter(k => state.kpiStatus[k.id] === 'tercapai').length;
+            const overallPct = Math.round(((doneAgenda + doneKpi) / (totalAgenda + KPI_ITEMS.length)) * 100);
+            const agendaPct = Math.round((doneAgenda / totalAgenda) * 100);
+
+            ['nav-progress-text', 'nav-progress-text-mobile'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = `${overallPct}%`; });
+            ['nav-progress-bar', 'nav-progress-bar-mobile'].forEach(id => { const el = document.getElementById(id); if (el) el.style.width = `${overallPct}%`; });
+            const rt = document.getElementById('roadmap-overall-text'); if (rt) rt.textContent = `${doneAgenda} / ${totalAgenda} (${agendaPct}%)`;
+            const rb = document.getElementById('roadmap-overall-badge'); if (rb) rb.textContent = `${agendaPct}%`;
+            const ks = document.getElementById('kpi-summary-text'); if (ks) ks.textContent = `${doneKpi} / ${KPI_ITEMS.length}`;
+        }
+
+        function toggleDivision(id) { state.openDivisions[id] = !state.openDivisions[id]; renderDivisions(); }
+        function toggleAllDivisions(open) { DIVISIONS.forEach(d => state.openDivisions[d.id] = open); renderDivisions(); }
+
+        function renderDivisions() {
+            const query = (document.getElementById('division-search')?.value || '').trim().toLowerCase();
+            const container = document.getElementById('divisions-container');
+            if (!container) return;
+
+            const filtered = DIVISIONS.filter(d => {
+                if (!query) return true;
+                const hay = (d.name + ' ' + d.focus + ' ' + d.goal + ' ' + JSON.stringify(d.sections) + ' ' + (d.outputs || []).join(' ')).toLowerCase();
+                return hay.includes(query);
+            });
+
+            if (filtered.length === 0) {
+                container.innerHTML = `<div class="bg-white rounded-2xl p-10 text-center border border-cream-300 text-charcoal-muted text-sm">Tidak ada divisi atau program yang cocok dengan pencarian "<strong>${escapeHtml(query)}</strong>".</div>`;
+                return;
+            }
+
+            container.innerHTML = filtered.map(div => {
+                const isOpen = !!state.openDivisions[div.id] || query.length > 0;
+                return `
+                    <div class="print-card bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden transition-all">
+                        <button onclick="toggleDivision('${div.id}')" class="w-full p-5 sm:p-6 flex items-center justify-between gap-4 text-left hover:bg-cream-50/80 transition-colors">
+                            <div class="flex items-center gap-4 min-w-0">
+                                <div class="w-11 h-11 rounded-xl bg-maroon text-gold-light flex items-center justify-center shrink-0 shadow-sm">
+                                    <i data-lucide="${div.icon}" class="w-5 h-5"></i>
+                                </div>
+                                <div class="min-w-0">
+                                    <div class="text-[11px] font-bold text-gold-dark uppercase tracking-wider">Struktur ${div.num} • ${div.focus}</div>
+                                    <h3 class="font-serif text-lg sm:text-xl font-bold text-maroon-dark truncate">${div.name}</h3>
+                                </div>
+                            </div>
+                            <div class="w-8 h-8 rounded-full bg-cream-200 text-maroon flex items-center justify-center shrink-0 no-print transition-transform ${isOpen ? 'rotate-180' : ''}">
+                                <i data-lucide="chevron-down" class="w-4 h-4"></i>
+                            </div>
+                        </button>
+
+                        <div class="${isOpen ? 'block' : 'hidden'} px-5 sm:px-6 pb-6 pt-2 border-t border-cream-200 space-y-5">
+                            <p class="text-sm text-charcoal bg-cream-50 p-4 rounded-xl border border-cream-200 leading-relaxed">
+                                <strong class="text-maroon-dark">Tujuan / Fokus:</strong> ${div.goal}
+                            </p>
+
+                            <div class="grid grid-cols-1 ${div.sections.length > 1 ? 'lg:grid-cols-2' : ''} gap-4">
+                                ${div.sections.map(sec => `
+                                    <div class="bg-cream-50/50 rounded-xl p-4 border border-cream-200">
+                                        <h4 class="font-serif font-bold text-maroon-dark text-base mb-2.5">${sec.title}</h4>
+                                        ${sec.type === 'text' ? `<p class="text-xs sm:text-sm text-charcoal leading-relaxed">${sec.text}</p>` : ''}
+                                        ${sec.type === 'list' ? `
+                                            <ul class="space-y-1.5 text-xs sm:text-sm text-charcoal">
+                                                ${sec.items.map(it => `<li class="flex items-start gap-2"><span class="w-1.5 h-1.5 rounded-full bg-gold mt-2 shrink-0"></span><span>${it}</span></li>`).join('')}
+                                            </ul>
+                                        ` : ''}
+                                        ${sec.type === 'numbered' ? `
+                                            <ol class="space-y-1.5 text-xs sm:text-sm text-charcoal list-decimal list-inside marker:text-maroon marker:font-bold">
+                                                ${sec.items.map(it => `<li class="leading-relaxed">${it}</li>`).join('')}
+                                            </ol>
+                                        ` : ''}
+                                    </div>
+                                `).join('')}
+                            </div>
+
+                            ${div.outputs.length > 0 ? `<div class="pt-2"><h4 class="text-xs font-bold uppercase tracking-wider text-maroon mb-2.5 flex items-center gap-1.5"><i data-lucide="check-circle-2" class="w-4 h-4 text-gold-dark"></i>Output yang Diharapkan</h4><div class="flex flex-wrap gap-2">${div.outputs.map(out => `<span class="px-3 py-1.5 rounded-lg bg-maroon-soft text-maroon-dark text-xs font-medium border border-maroon/10">${out}</span>`).join('')}</div></div>` : ''}
+                            ${div.note ? `<div class="bg-gold-soft/60 border-l-4 border-gold p-3.5 rounded-r-xl text-xs sm:text-sm text-charcoal leading-relaxed">${div.note}</div>` : ''}
+                            ${(() => {
+                                const divArticles = state.journalItems.filter(it => it.division === div.name);
+                                const doneCount = divArticles.filter(it => it.done).length;
+                                if (!divArticles.length) return '';
+                                return `
+                                    <div class="pt-3 border-t border-cream-200">
+                                        <div class="flex items-center justify-between gap-2 mb-2.5">
+                                            <h4 class="text-xs font-bold uppercase tracking-wider text-maroon flex items-center gap-1.5">
+                                                <i data-lucide="newspaper" class="w-4 h-4 text-gold-dark"></i>
+                                                Ceklis Artikel Bergilir Lirik Journal (${doneCount}/${divArticles.length} Terbit)
+                                            </h4>
+                                            <button onclick="switchTab('journal')" class="text-[11px] font-semibold text-maroon hover:underline no-print">Lihat Semua (24) →</button>
+                                        </div>
+                                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                                            ${divArticles.map(art => `
+                                                <label class="flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${art.done ? 'bg-cream-50 border-cream-200 text-charcoal-subtle' : 'bg-white border-cream-200 hover:border-gold'}">
+                                                    <input type="checkbox" ${art.done ? 'checked' : ''} onchange="toggleJournalDone(${art.week}); renderDivisions();" class="lirik-check mt-0.5">
+                                                    <div class="min-w-0">
+                                                        <div class="text-xs font-bold ${art.done ? 'line-through text-charcoal-subtle' : 'text-maroon-dark'}">Pekan ${art.week} • ${art.month}</div>
+                                                        <div class="text-[11px] text-charcoal-muted truncate">${art.title ? escapeHtml(art.title) : art.label + ' (Belum ada judul)'}</div>
+                                                    </div>
+                                                </label>
+                                            `).join('')}
+                                        </div>
+                                    </div>
+                                `;
+                            })()}
+                        </div>
+                    </div>`;
+            }).join('');
+            lucide.createIcons();
+        }
+
+        function switchMonth(id) { state.activeMonth = id; renderRoadmap(); }
+        function toggleAgenda(key) { state.agendaChecked[key] = !state.agendaChecked[key]; saveState('Status agenda diperbarui'); updateAllProgressUI(); renderRoadmap(); }
+
+        function renderRoadmap() {
+            const tabsEl = document.getElementById('month-tabs');
+            const containerEl = document.getElementById('roadmap-months-container');
+            if (!tabsEl || !containerEl) return;
+            tabsEl.innerHTML = ROADMAP_MONTHS.map(m => {
+                const done = m.agendas.filter((_, i) => state.agendaChecked[`${m.id}-${i}`]).length;
+                const active = state.activeMonth === m.id;
+                return `<button onclick="switchMonth('${m.id}')" class="shrink-0 px-4 py-2.5 rounded-xl border flex items-center gap-3 ${active ? 'bg-maroon text-cream border-maroon' : 'bg-white text-charcoal border-cream-300'}"><span class="font-serif font-bold text-sm">${m.label}</span><span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${active ? 'bg-gold text-maroon-deep' : 'bg-cream-200 text-maroon'}">${done}/${m.agendas.length}</span></button>`;
+            }).join('');
+            containerEl.innerHTML = ROADMAP_MONTHS.map(m => {
+                const done = m.agendas.filter((_, i) => state.agendaChecked[`${m.id}-${i}`]).length;
+                const pct = Math.round((done / m.agendas.length) * 100);
+                return `
+                    <div class="print-card ${state.activeMonth === m.id ? 'block' : 'hidden'} bg-white rounded-2xl border border-cream-300 shadow-editorial overflow-hidden">
+                        <div class="p-6 bg-gradient-to-r from-cream-50 to-gold-soft/30 border-b border-cream-200 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                            <div><div class="text-xs font-bold text-gold-dark uppercase tracking-widest mb-1">${m.label} 2027 • ${m.theme}</div><h3 class="font-serif text-xl sm:text-2xl font-bold text-maroon-dark">Fokus: ${m.focus}</h3></div>
+                            <div class="flex items-center gap-3"><div class="w-32 bg-cream-200 rounded-full h-2.5 overflow-hidden"><div class="progress-fill h-full bg-maroon rounded-full" style="width:${pct}%"></div></div><span class="text-xs font-bold text-maroon">${done}/${m.agendas.length}</span></div>
+                        </div>
+                        <div class="p-5 sm:p-7 space-y-2.5">
+                            ${m.agendas.map((ag, idx) => { const k = `${m.id}-${idx}`; const c = !!state.agendaChecked[k]; return `<label class="flex items-start gap-3.5 p-3.5 rounded-xl border cursor-pointer ${c ? 'bg-cream-50 border-cream-200 text-charcoal-subtle' : 'bg-white border-cream-200 hover:border-gold'}"><input type="checkbox" ${c ? 'checked' : ''} onchange="toggleAgenda('${k}')" class="lirik-check mt-0.5"><span class="text-sm ${c ? 'line-through' : 'font-medium'}">${ag}</span></label>`; }).join('')}
+                        </div>
+                        <div class="px-6 py-4 bg-maroon-soft/60 border-t border-cream-200 text-xs sm:text-sm text-maroon-dark"><strong>Target bulan ini:</strong> ${m.target}</div>
+                    </div>`;
+            }).join('');
+        }
+
+        function setKpiStatus(id, st) { state.kpiStatus[id] = st; saveState('Status KPI diperbarui'); updateAllProgressUI(); renderKpiTable(); }
+        function renderKpiTable() {
+            const tb = document.getElementById('kpi-table-body');
+            if (!tb) return;
+            tb.innerHTML = KPI_ITEMS.map((item, idx) => {
+                const st = state.kpiStatus[item.id] || 'belum';
+                return `<tr class="hover:bg-cream-50/70"><td class="py-3.5 px-5 text-center text-xs font-bold">${idx + 1}</td><td class="py-3.5 px-4 font-serif font-bold text-maroon-dark">${item.field}</td><td class="py-3.5 px-4">${item.target}</td><td class="py-3.5 px-5 text-right"><select onchange="setKpiStatus('${item.id}',this.value)" class="text-xs font-semibold px-3 py-1.5 rounded-lg border ${st === 'tercapai' ? 'bg-maroon text-cream border-maroon' : st === 'proses' ? 'bg-gold-soft text-gold-dark border-gold' : 'bg-cream-100 border-cream-300'}"><option value="belum" ${st === 'belum' ? 'selected' : ''}>Belum Mulai</option><option value="proses" ${st === 'proses' ? 'selected' : ''}>Dalam Proses</option><option value="tercapai" ${st === 'tercapai' ? 'selected' : ''}>✓ Tercapai</option></select></td></tr>`;
+            }).join('');
+        }
+
+        function setJournalFilter(v) { state.journalFilter = v; renderJournalChecklist(); }
+        function toggleJournalDone(w) { const it = state.journalItems.find(x => x.week === w); if (!it) return; it.done = !it.done; saveJournalItems('Status Lirik Journal diperbarui'); renderJournalChecklist(); }
+        function updateJournalDivision(w, d) { const it = state.journalItems.find(x => x.week === w); if (!it) return; it.division = d; saveJournalItems(); }
+        function updateJournalTitle(w, t) { const it = state.journalItems.find(x => x.week === w); if (!it) return; it.title = t; saveJournalItems(); }
+        function renderJournalChecklist() {
+            const tb = document.getElementById('journal-table-body');
+            if (!tb) return;
+            const sel = document.getElementById('journal-div-filter');
+            if (sel && sel.options.length <= 1) DIVISIONS.forEach(d => { const o = document.createElement('option'); o.value = d.name; o.textContent = d.name; sel.appendChild(o); });
+            const done = state.journalItems.filter(x => x.done).length;
+            const pt = document.getElementById('journal-progress-text'); if (pt) pt.textContent = `${done} / 24`;
+            const pb = document.getElementById('journal-progress-bar'); if (pb) pb.style.width = `${Math.round((done / 24) * 100)}%`;
+            document.querySelectorAll('.journal-filter-btn').forEach(b => b.className = b.dataset.jfilter === state.journalFilter ? 'journal-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-maroon text-cream' : 'journal-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-cream-300 text-charcoal-muted');
+            const df = sel?.value || 'all';
+            const list = state.journalItems.filter(x => (state.journalFilter === 'semua' || (state.journalFilter === 'selesai' ? x.done : !x.done)) && (df === 'all' || x.division === df));
+            tb.innerHTML = list.map(it => `<tr class="${it.done ? 'bg-cream-50/80' : ''}"><td class="py-3 px-4 text-center"><input type="checkbox" ${it.done ? 'checked' : ''} onchange="toggleJournalDone(${it.week})" class="lirik-check"></td><td class="py-3 px-4"><div class="font-bold text-maroon-dark text-xs">Pekan ${it.week}</div><div class="text-[11px] text-charcoal-subtle">${it.month} • ${it.label}</div></td><td class="py-3 px-4"><select onchange="updateJournalDivision(${it.week},this.value)" class="w-full text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-cream-300 bg-white">${DIVISIONS.map(d => `<option value="${d.name}" ${it.division === d.name ? 'selected' : ''}>${d.name}</option>`).join('')}</select></td><td class="py-3 px-4"><input type="text" value="${escapeHtml(it.title)}" onchange="updateJournalTitle(${it.week},this.value)" placeholder="Tulis judul / topik artikel..." class="w-full px-3 py-1.5 text-xs bg-white border border-cream-300 rounded-lg ${it.done ? 'line-through text-charcoal-subtle' : ''}"></td><td class="py-3 px-4 text-center"><span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${it.done ? 'bg-maroon text-cream' : 'bg-gold-soft text-gold-dark'}">${it.done ? '✓ Terbit' : 'Belum'}</span></td></tr>`).join('');
+        }
+
+        function toggleBcsfForm(force = null) { const w = document.getElementById('bcsf-form-wrapper'); if (!w) return; const show = force !== null ? force : w.classList.contains('hidden'); w.classList.toggle('hidden', !show); }
+        function handleAddBcsfCommunity(e) { e.preventDefault(); state.bcsfCommunities.unshift({ id: 'bcsf-' + Date.now(), name: document.getElementById('bcsf-input-name').value.trim(), category: document.getElementById('bcsf-input-category').value.trim(), pic: document.getElementById('bcsf-input-pic').value.trim(), contact: document.getElementById('bcsf-input-contact').value.trim(), status: document.getElementById('bcsf-input-status').value, notes: document.getElementById('bcsf-input-notes').value.trim() || '-' }); saveBcsfCommunities('Komunitas ditambahkan ke BCSF!'); e.target.reset(); toggleBcsfForm(false); renderBcsfTable(); }
+        function updateBcsfStatus(id, st) { const c = state.bcsfCommunities.find(x => x.id === id); if (!c) return; c.status = st; saveBcsfCommunities('Status komunitas diperbarui'); renderBcsfTable(); }
+        function deleteBcsfCommunity(id) { state.bcsfCommunities = state.bcsfCommunities.filter(x => x.id !== id); saveBcsfCommunities('Komunitas dihapus'); renderBcsfTable(); }
+
+        // NOTES (CATATAN) LOGIC
+        function toggleNoteForm(force = null) {
+            const w = document.getElementById('note-form-wrapper');
+            if (!w) return;
+            const show = force !== null ? force : w.classList.contains('hidden');
+            w.classList.toggle('hidden', !show);
+            if (!show) {
+                document.getElementById('note-form')?.reset();
+                document.getElementById('note-edit-id').value = '';
+                document.getElementById('note-form-title').textContent = 'Tulis Catatan Baru';
+            } else {
+                document.getElementById('note-input-title')?.focus();
+            }
+        }
+
+        function handleSaveNote(e) {
+            e.preventDefault();
+            const editId = document.getElementById('note-edit-id').value;
+            const title = document.getElementById('note-input-title').value.trim();
+            const category = document.getElementById('note-input-category').value;
+            const content = document.getElementById('note-input-content').value.trim();
+            const pinned = document.getElementById('note-input-pinned').checked;
+            if (!title || !content) return;
+
+            if (editId) {
+                const target = state.notes.find(n => n.id === editId);
+                if (target) {
+                    target.title = title;
+                    target.category = category;
+                    target.content = content;
+                    target.pinned = pinned;
+                    target.updatedAt = Date.now();
+                }
+                saveNotes('Catatan berhasil diperbarui!');
+            } else {
+                state.notes.unshift({ id: 'note-' + Date.now(), title, category, content, pinned, updatedAt: Date.now() });
+                saveNotes('Catatan baru disimpan!');
+            }
+            toggleNoteForm(false);
+            renderNotes();
+        }
+
+        function editNote(id) {
+            const n = state.notes.find(x => x.id === id);
+            if (!n) return;
+            document.getElementById('note-edit-id').value = n.id;
+            document.getElementById('note-input-title').value = n.title;
+            document.getElementById('note-input-category').value = n.category;
+            document.getElementById('note-input-content').value = n.content;
+            document.getElementById('note-input-pinned').checked = !!n.pinned;
+            document.getElementById('note-form-title').textContent = 'Edit Catatan';
+            toggleNoteForm(true);
+        }
+
+        function togglePinNote(id) {
+            const n = state.notes.find(x => x.id === id);
+            if (!n) return;
+            n.pinned = !n.pinned;
+            saveNotes(n.pinned ? 'Catatan disematkan' : 'Sematkan dilepas');
+            renderNotes();
+        }
+
+        function deleteNote(id) {
+            state.notes = state.notes.filter(x => x.id !== id);
+            saveNotes('Catatan dihapus');
+            renderNotes();
+        }
+
+        function setNoteFilter(val) {
+            state.noteFilter = val;
+            renderNotes();
+        }
+
+        function renderNotes() {
+            const container = document.getElementById('notes-container');
+            if (!container) return;
+            document.querySelectorAll('.note-filter-btn').forEach(b => {
+                b.className = b.dataset.nfilter === state.noteFilter
+                    ? 'note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-maroon text-cream shadow-sm'
+                    : 'note-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-cream-300 text-charcoal-muted hover:bg-cream-200';
+            });
+            const q = (document.getElementById('note-search-input')?.value || '').trim().toLowerCase();
+            const list = [...state.notes]
+                .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || 0) - (a.updatedAt || 0))
+                .filter(n => (state.noteFilter === 'Semua' || n.category === state.noteFilter) && (!q || (n.title + ' ' + n.content + ' ' + n.category).toLowerCase().includes(q)));
+
+            if (list.length === 0) {
+                container.innerHTML = `<div class="col-span-full py-12 text-center text-sm text-charcoal-muted bg-white rounded-2xl border border-dashed border-cream-300">Belum ada catatan yang cocok. Klik <strong>Catatan Baru</strong> untuk menambahkan.</div>`;
+                return;
+            }
+
+            container.innerHTML = list.map(n => {
+                const dateStr = n.updatedAt ? new Date(n.updatedAt).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+                return `
+                    <article class="bg-white rounded-2xl p-5 border ${n.pinned ? 'border-gold shadow-editorial' : 'border-cream-300 shadow-sm'} flex flex-col gap-3">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="px-2 py-0.5 rounded-md bg-maroon-soft text-maroon text-[10px] font-bold uppercase tracking-wider">${escapeHtml(n.category)}</span>
+                                ${n.pinned ? `<span class="px-2 py-0.5 rounded-md bg-gold-soft text-gold-dark text-[10px] font-bold uppercase inline-flex items-center gap-1"><i data-lucide="pin" class="w-3 h-3"></i> Pin</span>` : ''}
+                            </div>
+                            <div class="flex items-center gap-1 shrink-0 no-print">
+                                <button onclick="togglePinNote('${n.id}')" title="${n.pinned ? 'Lepas pin' : 'Sematkan'}" class="p-1.5 rounded-lg ${n.pinned ? 'text-gold-dark bg-gold-soft' : 'text-charcoal-subtle hover:bg-cream-200'}"><i data-lucide="pin" class="w-3.5 h-3.5"></i></button>
+                                <button onclick="editNote('${n.id}')" title="Edit" class="p-1.5 rounded-lg text-charcoal-subtle hover:text-maroon hover:bg-maroon-soft"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
+                                <button onclick="deleteNote('${n.id}')" title="Hapus" class="p-1.5 rounded-lg text-charcoal-subtle hover:text-red-600 hover:bg-red-50"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                            </div>
+                        </div>
+                        <h3 class="font-serif font-bold text-maroon-dark text-base leading-snug">${escapeHtml(n.title)}</h3>
+                        <p class="text-xs sm:text-sm text-charcoal-muted leading-relaxed whitespace-pre-line flex-1">${escapeHtml(n.content)}</p>
+                        <div class="pt-2 border-t border-cream-200 text-[11px] text-charcoal-subtle">Diperbarui: ${dateStr}</div>
+                    </article>
+                `;
+            }).join('');
+            lucide.createIcons();
+        }
+        function setBcsfFilter(v) { state.bcsfFilter = v; renderBcsfTable(); }
+        function renderBcsfTable() {
+            const tb = document.getElementById('bcsf-table-body');
+            if (!tb) return;
+            document.getElementById('bcsf-stat-total').textContent = state.bcsfCommunities.length;
+            document.getElementById('bcsf-stat-target').textContent = state.bcsfCommunities.filter(c => c.status === 'Target Strategis').length;
+            document.getElementById('bcsf-stat-penjajakan').textContent = state.bcsfCommunities.filter(c => c.status === 'Dalam Penjajakan').length;
+            document.getElementById('bcsf-stat-bergabung').textContent = state.bcsfCommunities.filter(c => c.status === 'Bergabung').length;
+            document.querySelectorAll('.bcsf-filter-btn').forEach(b => b.className = b.dataset.bcsfFilter === state.bcsfFilter ? 'bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-maroon text-cream' : 'bcsf-filter-btn shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cream-100 text-charcoal-muted');
+            const q = (document.getElementById('bcsf-search-input')?.value || '').trim().toLowerCase();
+            const filtered = state.bcsfCommunities.filter(c => (state.bcsfFilter === 'Semua' || c.status === state.bcsfFilter) && (!q || (c.name + ' ' + c.category + ' ' + c.pic).toLowerCase().includes(q)));
+            tb.innerHTML = filtered.map(c => `<tr><td class="py-3.5 px-5"><div class="font-serif font-bold text-maroon-dark">${escapeHtml(c.name)}</div><span class="px-2 py-0.5 rounded bg-cream-200 text-[11px]">${escapeHtml(c.category)}</span></td><td class="py-3.5 px-4"><div class="text-xs font-semibold">${escapeHtml(c.pic)}</div><div class="text-xs text-charcoal-subtle">${escapeHtml(c.contact)}</div></td><td class="py-3.5 px-4 text-xs text-charcoal-muted">${escapeHtml(c.notes)}</td><td class="py-3.5 px-4"><select onchange="updateBcsfStatus('${c.id}',this.value)" class="w-full text-xs font-semibold px-2.5 py-1.5 rounded-lg border ${c.status === 'Bergabung' ? 'bg-maroon text-cream border-maroon' : c.status === 'Dalam Penjajakan' ? 'bg-gold-soft text-gold-dark border-gold' : 'bg-cream-100 border-cream-300'}"><option value="Target Strategis" ${c.status === 'Target Strategis' ? 'selected' : ''}>Target Strategis</option><option value="Dalam Penjajakan" ${c.status === 'Dalam Penjajakan' ? 'selected' : ''}>Dalam Penjajakan</option><option value="Bergabung" ${c.status === 'Bergabung' ? 'selected' : ''}>✓ Bergabung</option></select></td><td class="py-3.5 px-5 text-center no-print"><button onclick="deleteBcsfCommunity('${c.id}')" class="p-1.5 rounded-lg text-charcoal-subtle hover:text-maroon"><i data-lucide="trash-2" class="w-4 h-4"></i></button></td></tr>`).join('');
+            lucide.createIcons();
+        }
+
+        function renderChannels() {
+            const el = document.getElementById('chat-channels-list');
+            if (!el) return;
+            el.innerHTML = CHANNELS.map(ch => `<button onclick="state.activeChannel='${ch.id}';renderChannels();window.renderChatMessages()" class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold ${state.activeChannel === ch.id ? 'bg-maroon text-cream' : 'text-charcoal-muted hover:bg-cream-200'}"># ${ch.label}</button>`).join('');
+            const title = document.getElementById('chat-active-channel-title'); if (title) title.textContent = '# ' + state.activeChannel;
+        }
+        function saveChatProfile() { try { localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify({ sender: (document.getElementById('chat-sender-name')?.value || '').trim(), division: document.getElementById('chat-sender-division')?.value || 'Pengurus Inti' })); } catch (_) {} }
+        window.renderChatMessages = function () {
+            const listEl = document.getElementById('chat-messages-list');
+            if (!listEl) return;
+            const msgs = (window.lirikChat?.messages || []).filter(m => (m.channel || 'umum') === state.activeChannel);
+            listEl.innerHTML = msgs.length === 0 ? `<div class="text-center text-xs text-charcoal-subtle py-12">Belum ada pesan di #${state.activeChannel}.</div>` : msgs.map(m => `<div class="bg-white border border-cream-300 rounded-2xl p-3.5 shadow-sm"><div class="flex items-center gap-2 mb-1"><span class="text-xs font-bold text-maroon-dark">${escapeHtml(m.sender)}</span><span class="text-[10px] px-1.5 py-0.5 rounded bg-maroon-soft text-maroon font-medium">${escapeHtml(m.division)}</span></div><p class="text-xs sm:text-sm text-charcoal">${escapeHtml(m.text)}</p></div>`).join('');
+            listEl.scrollTop = listEl.scrollHeight;
+        };
+        function handleChatKeydown(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }
+        async function handleSendChat(e) {
+            e.preventDefault();
+            const input = document.getElementById('chat-input');
+            const text = (input.value || '').trim();
+            if (!text) return;
+            await window.sendChatMessageToBackend({ channel: state.activeChannel, sender: (document.getElementById('chat-sender-name').value || '').trim() || 'Anggota Lirik', division: document.getElementById('chat-sender-division').value || 'Pengurus Inti', text });
+            input.value = '';
+        }
+
+        function openResetModal() { const m = document.getElementById('reset-modal'); m.classList.remove('hidden'); m.classList.add('flex'); }
+        function closeResetModal() { const m = document.getElementById('reset-modal'); m.classList.add('hidden'); m.classList.remove('flex'); }
+        function confirmReset() { state.agendaChecked = {}; state.kpiStatus = {}; state.journalItems = buildDefaultJournalItems(); saveState('Seluruh progres telah direset'); saveJournalItems(); closeResetModal(); updateAllProgressUI(); renderRoadmap(); renderKpiTable(); renderJournalChecklist(); }
+
+        // AUTH GATE
+        window.showAuthGate = function () { document.getElementById('auth-gate')?.classList.remove('hidden'); document.getElementById('app-header')?.classList.add('hidden'); document.getElementById('app-main')?.classList.add('hidden'); document.getElementById('app-footer')?.classList.add('hidden'); lucide.createIcons(); };
+        window.onAuthSuccess = function ({ email, name, division }) { document.getElementById('auth-gate')?.classList.add('hidden'); document.getElementById('app-header')?.classList.remove('hidden'); document.getElementById('app-main')?.classList.remove('hidden'); document.getElementById('app-footer')?.classList.remove('hidden'); document.getElementById('header-user-name').textContent = name || email.split('@')[0]; if (name) document.getElementById('chat-sender-name').value = name; if (division) document.getElementById('chat-sender-division').value = division; saveChatProfile(); updateAllProgressUI(); switchTab('beranda'); lucide.createIcons(); };
+        function toggleAuthPasswordVisibility() { const pw = document.getElementById('auth-password'); pw.type = pw.type === 'password' ? 'text' : 'password'; }
+        async function handleAuthLogin(e) { e.preventDefault(); const errBox = document.getElementById('auth-error-box'); errBox.classList.add('hidden'); try { await window.loginWithAuthGate({ email: document.getElementById('auth-email').value, password: document.getElementById('auth-password').value, division: document.getElementById('auth-division').value }); showToast('Berhasil masuk!'); } catch (err) { document.getElementById('auth-error-text').textContent = err.message; errBox.classList.remove('hidden'); } }
+        async function handleAuthLogout() { await window.logoutFromAuthGate(); showToast('Anda telah keluar'); }
+
+        window.addEventListener('DOMContentLoaded', () => {
+            loadState();
+            renderDivisions();
+            renderRoadmap();
+            renderKpiTable();
+            renderBcsfTable();
+            renderJournalChecklist();
+            renderNotes();
+            renderChannels();
+            updateAllProgressUI();
+            switchTab('beranda');
+            window.renderChatMessages();
+            lucide.createIcons();
+        });
+    </script>
+</body>
+</html>
