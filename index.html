@@ -6,250 +6,6 @@
     <title>Roadmap Organisasi Lirik Sekitar — Batch 5 (Jan–Jun 2027)</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
-    <!-- Google Fonts: Playfair Display & Plus Jakarta Sans -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;1,500&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <!-- Lucide Icons -->
-    <script src="https://unpkg.com/lucide@latest"></script>
-    <!-- Firebase SDK (Real-time Chat & Auth) -->
-    <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, collection, addDoc, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'lirik-sekitar-batch5';
-        const rawConfig = typeof __firebase_config !== 'undefined' ? __firebase_config : null;
-        const LOCAL_CHAT_KEY = 'lirik_sekitar_local_chat_v2';
-        const LOCAL_AUTH_KEY = 'lirik_sekitar_auth_session_v1';
-
-        const LOCAL_AUTH_USERS = [
-            { email: 'admin@liriksekitar.id', password: 'lirikbatch5', name: 'Admin Lirik', division: 'Pengurus Inti' },
-            { email: 'tim@liriksekitar.id', password: 'batch5ok', name: 'Anggota Tim', division: 'Pengembangan & Pemberdayaan' }
-        ];
-
-        window.lirikChat = {
-            enabled: false,
-            authMode: 'local',
-            db: null,
-            auth: null,
-            user: null,
-            appId,
-            messages: [],
-            unsubscribe: null
-        };
-
-        async function initChatBackend() {
-            const statusEl = document.getElementById('chat-sync-status');
-            if (!rawConfig) {
-                window.lirikChat.authMode = 'local';
-                if (statusEl) statusEl.textContent = 'Mode Lokal • Tersimpan di Browser';
-                loadLocalChatMessages();
-                restoreLocalSession();
-                return;
-            }
-            try {
-                const firebaseConfig = JSON.parse(rawConfig);
-                const app = initializeApp(firebaseConfig);
-                const auth = getAuth(app);
-                const db = getFirestore(app);
-
-                window.lirikChat.authMode = 'firebase';
-                window.lirikChat.auth = auth;
-                window.lirikChat.db = db;
-
-                onAuthStateChanged(auth, (user) => {
-                    window.lirikChat.user = user;
-                    window.lirikChat.enabled = !!user;
-                    if (user) {
-                        if (statusEl) statusEl.textContent = 'Terhubung • Sinkron Real-Time';
-                        subscribeMessages();
-                        const email = user.email || 'Anggota';
-                        const displayName = user.displayName || email.split('@')[0];
-                        if (typeof window.onAuthSuccess === 'function') {
-                            window.onAuthSuccess({ email, name: displayName, division: '', mode: 'firebase' });
-                        }
-                    } else {
-                        if (window.lirikChat.unsubscribe) {
-                            window.lirikChat.unsubscribe();
-                            window.lirikChat.unsubscribe = null;
-                        }
-                        if (statusEl) statusEl.textContent = 'Menunggu Login...';
-                        if (typeof window.showAuthGate === 'function') {
-                            window.showAuthGate();
-                        }
-                    }
-                });
-            } catch (err) {
-                console.error('Chat init fallback:', err);
-                window.lirikChat.authMode = 'local';
-                if (statusEl) statusEl.textContent = 'Mode Lokal (Offline)';
-                loadLocalChatMessages();
-                restoreLocalSession();
-            }
-        }
-
-        function restoreLocalSession() {
-            try {
-                const raw = localStorage.getItem(LOCAL_AUTH_KEY);
-                if (raw) {
-                    const session = JSON.parse(raw);
-                    if (session && session.email) {
-                        if (typeof window.onAuthSuccess === 'function') {
-                            window.onAuthSuccess({ ...session, mode: 'local' });
-                        }
-                        return;
-                    }
-                }
-            } catch (_) {}
-            if (typeof window.showAuthGate === 'function') {
-                window.showAuthGate();
-            }
-        }
-
-        window.loginWithAuthGate = async function ({ email, password, division }) {
-            const cleanEmail = (email || '').trim().toLowerCase();
-            if (!cleanEmail || !password) throw new Error('Email dan password wajib diisi.');
-
-            if (window.lirikChat.authMode === 'firebase' && window.lirikChat.auth) {
-                try {
-                    const cred = await signInWithEmailAndPassword(window.lirikChat.auth, cleanEmail, password);
-                    if (division) {
-                        try {
-                            const prof = JSON.parse(localStorage.getItem('lirik_sekitar_chat_profile_v1') || '{}');
-                            localStorage.setItem('lirik_sekitar_chat_profile_v1', JSON.stringify({
-                                sender: prof.sender || cred.user.displayName || cleanEmail.split('@')[0],
-                                division
-                            }));
-                        } catch (_) {}
-                    }
-                    return;
-                } catch (err) {
-                    const localFallback = LOCAL_AUTH_USERS.find(u => u.email.toLowerCase() === cleanEmail && u.password === password);
-                    if (localFallback) {
-                        const session = { email: localFallback.email, name: localFallback.name, division: division || localFallback.division };
-                        localStorage.setItem(LOCAL_AUTH_KEY, JSON.stringify(session));
-                        if (typeof window.onAuthSuccess === 'function') {
-                            window.onAuthSuccess({ ...session, mode: 'local' });
-                        }
-                        return;
-                    }
-                    throw new Error('Email atau password salah, atau akun belum terdaftar.');
-                }
-            }
-
-            const match = LOCAL_AUTH_USERS.find(u => u.email.toLowerCase() === cleanEmail && u.password === password);
-            if (!match) {
-                throw new Error('Email atau password salah. Coba: admin@liriksekitar.id / lirikbatch5');
-            }
-            const session = { email: match.email, name: match.name, division: division || match.division };
-            localStorage.setItem(LOCAL_AUTH_KEY, JSON.stringify(session));
-            if (typeof window.onAuthSuccess === 'function') {
-                window.onAuthSuccess({ ...session, mode: 'local' });
-            }
-        };
-
-        window.logoutFromAuthGate = async function () {
-            if (window.lirikChat.authMode === 'firebase' && window.lirikChat.auth) {
-                try { await signOut(window.lirikChat.auth); } catch (_) {}
-            }
-            try { localStorage.removeItem(LOCAL_AUTH_KEY); } catch (_) {}
-            if (typeof window.showAuthGate === 'function') window.showAuthGate();
-        };
-
-        function subscribeMessages() {
-            const { db, user, appId, unsubscribe } = window.lirikChat;
-            if (!user || !db) return;
-            if (unsubscribe) unsubscribe();
-
-            const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'lirik_team_chat');
-            window.lirikChat.unsubscribe = onSnapshot(colRef, (snapshot) => {
-                const list = [];
-                snapshot.forEach((docSnap) => {
-                    const data = docSnap.data() || {};
-                    list.push({
-                        id: docSnap.id,
-                        channel: data.channel || 'umum',
-                        sender: data.sender || 'Anggota',
-                        division: data.division || 'Pengurus Inti',
-                        text: data.text || '',
-                        createdAtMs: data.createdAtMs || (data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now()),
-                        uid: data.uid || ''
-                    });
-                });
-                list.sort((a, b) => a.createdAtMs - b.createdAtMs);
-                window.lirikChat.messages = list;
-                if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
-            }, (err) => {
-                console.error('Chat snapshot error:', err);
-                loadLocalChatMessages();
-            });
-        }
-
-        function loadLocalChatMessages() {
-            try {
-                const raw = localStorage.getItem(LOCAL_CHAT_KEY);
-                if (raw) {
-                    window.lirikChat.messages = JSON.parse(raw);
-                } else {
-                    window.lirikChat.messages = [
-                        {
-                            id: 'welcome-1',
-                            channel: 'umum',
-                            sender: 'Sekretariat',
-                            division: 'Pengurus Inti',
-                            text: 'Selamat datang di Ruang Pesan Lirik Sekitar Batch 5! Gunakan tab ini untuk koordinasi lintas divisi, update Lirik Journal, atau diskusi BCSF.',
-                            createdAtMs: Date.now() - 3600000,
-                            uid: 'system'
-                        }
-                    ];
-                }
-            } catch (_) {
-                window.lirikChat.messages = [];
-            }
-            if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
-        }
-
-        window.sendChatMessageToBackend = async function ({ channel, sender, division, text }) {
-            const nowMs = Date.now();
-            const { enabled, db, user, appId } = window.lirikChat;
-            const msgChannel = channel || 'umum';
-
-            if (enabled && user && db) {
-                const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'lirik_team_chat');
-                await addDoc(colRef, {
-                    channel: msgChannel,
-                    sender,
-                    division,
-                    text,
-                    uid: user.uid,
-                    createdAtMs: nowMs,
-                    createdAt: serverTimestamp()
-                });
-                return;
-            }
-
-            const nextList = [
-                ...(window.lirikChat.messages || []),
-                {
-                    id: 'local-' + nowMs,
-                    channel: msgChannel,
-                    sender,
-                    division,
-                    text,
-                    createdAtMs: nowMs,
-                    uid: 'local-user'
-                }
-            ];
-            window.lirikChat.messages = nextList;
-            localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(nextList));
-            if (typeof window.renderChatMessages === 'function') window.renderChatMessages();
-        };
-
-        window.addEventListener('DOMContentLoaded', () => {
-            initChatBackend();
-        });
-    </script>
     <script>
         tailwind.config = {
             theme: {
@@ -291,6 +47,301 @@
                     }
                 }
             }
+        }
+    </script>
+    <!-- Google Fonts: Playfair Display & Plus Jakarta Sans -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;1,500&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDK (Real-time Chat & Auth — lirik2027-7cf4e) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import {
+            getAuth,
+            signInWithEmailAndPassword,
+            signOut,
+            onAuthStateChanged
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import {
+            getFirestore,
+            collection,
+            addDoc,
+            deleteDoc,
+            doc,
+            onSnapshot,
+            query,
+            orderBy,
+            limit,
+            serverTimestamp
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyAarcR20VcVe_Reo5J-dZwLDOpiYu51tlo",
+            authDomain: "lirik2027-7cf4e.firebaseapp.com",
+            projectId: "lirik2027-7cf4e",
+            storageBucket: "lirik2027-7cf4e.firebasestorage.app",
+            messagingSenderId: "772236932926",
+            appId: "1:772236932926:web:807fe441e2c93246b95e6f"
+        };
+
+        const appId = "lirik-sekitar-batch5";
+        const LEGACY_LOCAL_AUTH_KEY = "lirik_sekitar_auth_session_v1";
+        const CHAT_PROFILE_STORAGE_KEY = "lirik_sekitar_chat_profile_v1";
+
+        const DIVISION_EMAIL_MAP = {
+            bph: "Pengurus Inti",
+            admin: "Pengurus Inti",
+            inti: "Pengurus Inti",
+            kewirus: "Kewirausahaan, Inventaris & Logistik",
+            humas: "Hubungan & Relasi",
+            pepe: "Pengembangan & Pemberdayaan",
+            eksis: "ELSIS",
+            mancar: "Manajemen Acara",
+            kemed: "Kreatif & Media"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        window.lirikChat = {
+            enabled: false,
+            authMode: "firebase",
+            db,
+            auth,
+            user: null,
+            appId,
+            messages: [],
+            unsubscribe: null,
+            initialLoaded: false,
+            unreadCount: 0,
+            seenIds: new Set()
+        };
+
+        function resolveDivisionFromEmail(email) {
+            const prefix = (email || "").split("@")[0].toLowerCase().trim();
+            return DIVISION_EMAIL_MAP[prefix] || "";
+        }
+
+        function setChatStatus(text, isError = false) {
+            const statusEl = document.getElementById("chat-sync-status");
+            if (!statusEl) return;
+            statusEl.textContent = text;
+            statusEl.className = isError
+                ? "text-[11px] font-semibold text-red-600 mt-0.5"
+                : "text-[11px] text-emerald-700 font-medium mt-0.5";
+        }
+
+        function mapAuthError(err) {
+            const code = err?.code || "";
+            switch (code) {
+                case "auth/invalid-credential":
+                case "auth/wrong-password":
+                case "auth/user-not-found":
+                    return "Email atau password salah. Pastikan sesuai akun yang terdaftar di Firebase Authentication.";
+                case "auth/invalid-email":
+                    return "Format email tidak valid.";
+                case "auth/operation-not-allowed":
+                    return "Metode login Email/Password belum diaktifkan di Firebase Console (Authentication → Sign-in method).";
+                case "auth/unauthorized-domain":
+                    return "Domain web ini belum terdaftar di Authorized Domains Firebase Console.";
+                case "auth/user-disabled":
+                    return "Akun ini sedang dinonaktifkan oleh admin.";
+                case "auth/too-many-requests":
+                    return "Terlalu banyak percobaan login. Tunggu beberapa saat lalu coba lagi.";
+                case "auth/network-request-failed":
+                    return "Gagal terhubung ke Firebase. Periksa koneksi internet kamu.";
+                default:
+                    return err?.message || "Gagal masuk. Periksa kembali email dan password.";
+            }
+        }
+
+        function subscribeMessages() {
+            if (window.lirikChat.unsubscribe) {
+                window.lirikChat.unsubscribe();
+                window.lirikChat.unsubscribe = null;
+            }
+
+            const currentUid = auth.currentUser?.uid || "";
+            const colRef = collection(db, "artifacts", appId, "public", "data", "lirik_team_chat");
+            const q = query(colRef, orderBy("createdAtMs", "desc"), limit(150));
+
+            setChatStatus("Menyinkronkan pesan real-time...");
+
+            window.lirikChat.unsubscribe = onSnapshot(
+                q,
+                (snapshot) => {
+                    const list = [];
+                    snapshot.forEach((docSnap) => {
+                        const data = docSnap.data() || {};
+                        list.push({
+                            id: docSnap.id,
+                            channel: data.channel || "umum",
+                            sender: data.sender || "Anggota",
+                            division: data.division || "Pengurus Inti",
+                            text: data.text || "",
+                            email: data.email || "",
+                            createdAtMs: data.createdAtMs || (data.createdAt?.toMillis ? data.createdAt.toMillis() : Date.now()),
+                            uid: data.uid || ""
+                        });
+                    });
+
+                    list.sort((a, b) => a.createdAtMs - b.createdAtMs);
+
+                    if (!window.lirikChat.initialLoaded) {
+                        list.forEach((m) => window.lirikChat.seenIds.add(m.id));
+                        window.lirikChat.initialLoaded = true;
+                        window.lirikChat.unreadCount = 0;
+                    } else {
+                        const activeTab = typeof window.getActiveTab === "function" ? window.getActiveTab() : "";
+                        list.forEach((m) => {
+                            if (!window.lirikChat.seenIds.has(m.id)) {
+                                window.lirikChat.seenIds.add(m.id);
+                                if (m.uid !== currentUid && activeTab !== "pesan") {
+                                    window.lirikChat.unreadCount += 1;
+                                }
+                            }
+                        });
+                    }
+
+                    window.lirikChat.messages = list;
+                    setChatStatus("Terhubung • Firebase Real-Time (lirik2027-7cf4e)");
+
+                    if (typeof window.updateUnreadBadge === "function") {
+                        window.updateUnreadBadge();
+                    }
+                    if (typeof window.renderChatMessages === "function") {
+                        window.renderChatMessages();
+                    }
+                },
+                (err) => {
+                    console.error("Chat snapshot error:", err);
+                    const msg = err?.code === "permission-denied"
+                        ? "Akses Firestore ditolak — periksa tab Rules di Firebase Console."
+                        : "Gagal sinkron Firestore — cek Rules / koneksi.";
+                    setChatStatus(msg, true);
+                }
+            );
+        }
+
+        window.loginWithAuthGate = async function ({ email, password, division }) {
+            const cleanEmail = (email || "").trim().toLowerCase();
+            if (!cleanEmail || !password) {
+                throw new Error("Email dan password wajib diisi.");
+            }
+            try {
+                const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+                const resolvedDiv = division || resolveDivisionFromEmail(cleanEmail) || "Pengurus Inti";
+                let existing = {};
+                try {
+                    existing = JSON.parse(localStorage.getItem(CHAT_PROFILE_STORAGE_KEY) || "{}");
+                } catch (_) {}
+                const sameUser = existing.email === cleanEmail;
+                localStorage.setItem(
+                    CHAT_PROFILE_STORAGE_KEY,
+                    JSON.stringify({
+                        email: cleanEmail,
+                        sender: (sameUser && existing.sender) ? existing.sender : (cred.user.displayName || cleanEmail.split("@")[0]),
+                        division: division || (sameUser && existing.division ? existing.division : resolvedDiv)
+                    })
+                );
+            } catch (err) {
+                console.error("Firebase login error:", err?.code, err?.message);
+                throw new Error(mapAuthError(err));
+            }
+        };
+
+        window.logoutFromAuthGate = async function () {
+            if (window.lirikChat.unsubscribe) {
+                window.lirikChat.unsubscribe();
+                window.lirikChat.unsubscribe = null;
+            }
+            window.lirikChat.messages = [];
+            window.lirikChat.initialLoaded = false;
+            window.lirikChat.unreadCount = 0;
+            window.lirikChat.seenIds.clear();
+            try { localStorage.removeItem(LEGACY_LOCAL_AUTH_KEY); } catch (_) {}
+            await signOut(auth);
+        };
+
+        window.sendChatMessageToBackend = async function ({ channel, sender, division, text }) {
+            const user = auth.currentUser;
+            if (!user) {
+                throw new Error("Sesi login belum aktif. Silakan login kembali.");
+            }
+            const nowMs = Date.now();
+            const colRef = collection(db, "artifacts", appId, "public", "data", "lirik_team_chat");
+            await addDoc(colRef, {
+                channel: channel || "umum",
+                sender,
+                division,
+                text,
+                uid: user.uid,
+                email: user.email || "",
+                createdAtMs: nowMs,
+                createdAt: serverTimestamp()
+            });
+        };
+
+        window.deleteChatMessageFromBackend = async function (msgId) {
+            const user = auth.currentUser;
+            if (!user || !msgId) {
+                throw new Error("Sesi login belum aktif.");
+            }
+            const docRef = doc(db, "artifacts", appId, "public", "data", "lirik_team_chat", msgId);
+            await deleteDoc(docRef);
+        };
+
+        function startAuthListener() {
+            try { localStorage.removeItem(LEGACY_LOCAL_AUTH_KEY); } catch (_) {}
+            onAuthStateChanged(auth, (user) => {
+                window.lirikChat.user = user;
+                window.lirikChat.enabled = !!user;
+
+                if (user) {
+                    const cleanEmail = (user.email || "").toLowerCase();
+                    let saved = {};
+                    try {
+                        saved = JSON.parse(localStorage.getItem(CHAT_PROFILE_STORAGE_KEY) || "{}");
+                    } catch (_) {}
+                    const sameUser = saved.email === cleanEmail;
+                    const displayName = (sameUser && saved.sender)
+                        ? saved.sender
+                        : (user.displayName || cleanEmail.split("@")[0] || "Pengurus");
+                    const division = (sameUser && saved.division)
+                        ? saved.division
+                        : (resolveDivisionFromEmail(cleanEmail) || "Pengurus Inti");
+
+                    subscribeMessages();
+                    if (typeof window.onAuthSuccess === "function") {
+                        window.onAuthSuccess({ email: cleanEmail, name: displayName, division, mode: "firebase" });
+                    }
+                } else {
+                    if (window.lirikChat.unsubscribe) {
+                        window.lirikChat.unsubscribe();
+                        window.lirikChat.unsubscribe = null;
+                    }
+                    window.lirikChat.messages = [];
+                    window.lirikChat.initialLoaded = false;
+                    window.lirikChat.unreadCount = 0;
+                    window.lirikChat.seenIds.clear();
+                    setChatStatus("Menunggu login pengurus...", false);
+                    if (typeof window.updateUnreadBadge === "function") {
+                        window.updateUnreadBadge();
+                    }
+                    if (typeof window.showAuthGate === "function") {
+                        window.showAuthGate();
+                    }
+                }
+            });
+        }
+
+        if (document.readyState === "loading") {
+            window.addEventListener("DOMContentLoaded", startAuthListener);
+        } else {
+            startAuthListener();
         }
     </script>
     <style>
@@ -408,14 +459,14 @@
                             <option value="Kreatif & Media">Kreatif &amp; Media</option>
                         </select>
                     </div>
-                    <button type="submit" id="auth-submit-btn" class="w-full mt-2 py-3 px-4 rounded-xl bg-maroon hover:bg-maroon-dark text-cream font-semibold text-sm shadow-sm transition-colors inline-flex items-center justify-center gap-2">
+                    <button type="submit" id="auth-submit-btn" class="w-full mt-2 py-3 px-4 rounded-xl bg-maroon hover:bg-maroon-dark disabled:opacity-60 disabled:cursor-not-allowed text-cream font-semibold text-sm shadow-sm transition-colors inline-flex items-center justify-center gap-2">
                         <i data-lucide="log-in" class="w-4 h-4 text-gold-light"></i>
-                        <span>Masuk ke Workspace</span>
+                        <span id="auth-submit-label">Masuk ke Workspace</span>
                     </button>
                 </form>
 
                 <div class="mt-6 pt-5 border-t border-cream-200 text-center space-y-1">
-                    <p class="text-[11px] text-charcoal-subtle">Mode Lokal Demo: <strong>admin@liriksekitar.id</strong> / <strong>lirikbatch5</strong></p>
+                    <p class="text-[11px] text-charcoal-subtle">Akses khusus pengurus • Terhubung dengan Firebase Auth (<strong>lirik2027-7cf4e</strong>)</p>
                 </div>
             </div>
         </div>
@@ -1847,6 +1898,73 @@
             }
         }
 
+        function saveChatProfile() { try { localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify({ email: window.lirikChat?.user?.email || '', sender: (document.getElementById('chat-sender-name')?.value || '').trim(), division: document.getElementById('chat-sender-division')?.value || 'Pengurus Inti' })); } catch (_) {} }
+        window.getActiveTab = function () { return state.activeTab; };
+        window.updateUnreadBadge = function () {
+            const badge = document.getElementById('chat-unread-badge');
+            if (!badge) return;
+            const count = window.lirikChat?.unreadCount || 0;
+            if (count > 0) {
+                badge.textContent = count > 99 ? '99+' : String(count);
+                badge.classList.remove('hidden');
+                badge.classList.add('inline-flex');
+            } else {
+                badge.classList.add('hidden');
+                badge.classList.remove('inline-flex');
+            }
+        };
+        window.renderChatMessages = function () {
+            const listEl = document.getElementById('chat-messages-list');
+            if (!listEl) return;
+            const currentUid = window.lirikChat?.user?.uid || '';
+            const msgs = (window.lirikChat?.messages || []).filter(m => (m.channel || 'umum') === state.activeChannel);
+            listEl.innerHTML = msgs.length === 0
+                ? `<div class="text-center text-xs text-charcoal-subtle py-12">Belum ada pesan di #${state.activeChannel}.</div>`
+                : msgs.map(m => {
+                    const isMine = currentUid && m.uid === currentUid;
+                    const timeStr = m.createdAtMs ? new Date(m.createdAtMs).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '';
+                    return `
+                        <div class="flex ${isMine ? 'justify-end' : 'justify-start'}">
+                            <div class="max-w-[85%] sm:max-w-[75%] ${isMine ? 'bg-maroon text-cream border-maroon-dark' : 'bg-white text-charcoal border-cream-300'} border rounded-2xl p-3.5 shadow-sm">
+                                <div class="flex items-center justify-between gap-3 mb-1">
+                                    <div class="flex items-center gap-1.5 flex-wrap">
+                                        <span class="text-xs font-bold ${isMine ? 'text-gold-light' : 'text-maroon-dark'}">${escapeHtml(m.sender)}</span>
+                                        <span class="text-[10px] px-1.5 py-0.5 rounded ${isMine ? 'bg-white/15 text-cream' : 'bg-maroon-soft text-maroon'} font-medium">${escapeHtml(m.division)}</span>
+                                    </div>
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        <span class="text-[10px] ${isMine ? 'text-cream-200/80' : 'text-charcoal-subtle'}">${timeStr}</span>
+                                        ${isMine ? `<button type="button" onclick="handleDeleteChat('${m.id}')" title="Hapus pesan" class="p-0.5 rounded hover:bg-white/20 text-cream-200 hover:text-white"><i data-lucide="trash-2" class="w-3 h-3"></i></button>` : ''}
+                                    </div>
+                                </div>
+                                <p class="text-xs sm:text-sm whitespace-pre-line break-words">${escapeHtml(m.text)}</p>
+                            </div>
+                        </div>`;
+                }).join('');
+            listEl.scrollTop = listEl.scrollHeight;
+            lucide.createIcons();
+        };
+        async function handleDeleteChat(msgId) {
+            try {
+                await window.deleteChatMessageFromBackend(msgId);
+                showToast('Pesan dihapus');
+            } catch (err) {
+                showToast(err?.message || 'Gagal menghapus pesan');
+            }
+        }
+        function handleChatKeydown(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }
+        async function handleSendChat(e) {
+            e.preventDefault();
+            const input = document.getElementById('chat-input');
+            const text = (input.value || '').trim();
+            if (!text) return;
+            try {
+                await window.sendChatMessageToBackend({ channel: state.activeChannel, sender: (document.getElementById('chat-sender-name').value || '').trim() || 'Anggota Lirik', division: document.getElementById('chat-sender-division').value || 'Pengurus Inti', text });
+                input.value = '';
+            } catch (err) {
+                showToast(err?.message || 'Gagal mengirim pesan');
+            }
+        }
+
         function handleSaveNote(e) {
             e.preventDefault();
             const editId = document.getElementById('note-edit-id').value;
@@ -1967,31 +2085,14 @@
             el.innerHTML = CHANNELS.map(ch => `<button onclick="state.activeChannel='${ch.id}';renderChannels();window.renderChatMessages()" class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold ${state.activeChannel === ch.id ? 'bg-maroon text-cream' : 'text-charcoal-muted hover:bg-cream-200'}"># ${ch.label}</button>`).join('');
             const title = document.getElementById('chat-active-channel-title'); if (title) title.textContent = '# ' + state.activeChannel;
         }
-        function saveChatProfile() { try { localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify({ sender: (document.getElementById('chat-sender-name')?.value || '').trim(), division: document.getElementById('chat-sender-division')?.value || 'Pengurus Inti' })); } catch (_) {} }
-        window.renderChatMessages = function () {
-            const listEl = document.getElementById('chat-messages-list');
-            if (!listEl) return;
-            const msgs = (window.lirikChat?.messages || []).filter(m => (m.channel || 'umum') === state.activeChannel);
-            listEl.innerHTML = msgs.length === 0 ? `<div class="text-center text-xs text-charcoal-subtle py-12">Belum ada pesan di #${state.activeChannel}.</div>` : msgs.map(m => `<div class="bg-white border border-cream-300 rounded-2xl p-3.5 shadow-sm"><div class="flex items-center gap-2 mb-1"><span class="text-xs font-bold text-maroon-dark">${escapeHtml(m.sender)}</span><span class="text-[10px] px-1.5 py-0.5 rounded bg-maroon-soft text-maroon font-medium">${escapeHtml(m.division)}</span></div><p class="text-xs sm:text-sm text-charcoal">${escapeHtml(m.text)}</p></div>`).join('');
-            listEl.scrollTop = listEl.scrollHeight;
-        };
-        function handleChatKeydown(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }
-        async function handleSendChat(e) {
-            e.preventDefault();
-            const input = document.getElementById('chat-input');
-            const text = (input.value || '').trim();
-            if (!text) return;
-            await window.sendChatMessageToBackend({ channel: state.activeChannel, sender: (document.getElementById('chat-sender-name').value || '').trim() || 'Anggota Lirik', division: document.getElementById('chat-sender-division').value || 'Pengurus Inti', text });
-            input.value = '';
-        }
 
         function openResetModal() { const m = document.getElementById('reset-modal'); m.classList.remove('hidden'); m.classList.add('flex'); }
         function closeResetModal() { const m = document.getElementById('reset-modal'); m.classList.add('hidden'); m.classList.remove('flex'); }
         function confirmReset() { state.agendaChecked = {}; state.kpiStatus = {}; state.journalItems = buildDefaultJournalItems(); saveState('Seluruh progres telah direset'); saveJournalItems(); closeResetModal(); updateAllProgressUI(); renderRoadmap(); renderKpiTable(); renderJournalChecklist(); }
 
         // AUTH GATE
-        window.showAuthGate = function () { document.getElementById('auth-gate')?.classList.remove('hidden'); document.getElementById('app-header')?.classList.add('hidden'); document.getElementById('app-main')?.classList.add('hidden'); document.getElementById('app-footer')?.classList.add('hidden'); lucide.createIcons(); };
-        window.onAuthSuccess = function ({ email, name, division }) { document.getElementById('auth-gate')?.classList.add('hidden'); document.getElementById('app-header')?.classList.remove('hidden'); document.getElementById('app-main')?.classList.remove('hidden'); document.getElementById('app-footer')?.classList.remove('hidden'); document.getElementById('header-user-name').textContent = name || email.split('@')[0]; if (name) document.getElementById('chat-sender-name').value = name; if (division) document.getElementById('chat-sender-division').value = division; saveChatProfile(); updateAllProgressUI(); switchTab('beranda'); lucide.createIcons(); };
+        window.showAuthGate = function () { document.getElementById('auth-gate')?.classList.remove('hidden'); document.getElementById('app-header')?.classList.add('hidden'); document.getElementById('app-main')?.classList.add('hidden'); document.getElementById('app-footer')?.classList.add('hidden'); if (typeof lucide !== 'undefined') lucide.createIcons(); };
+        window.onAuthSuccess = function ({ email, name, division }) { document.getElementById('auth-gate')?.classList.add('hidden'); document.getElementById('app-header')?.classList.remove('hidden'); document.getElementById('app-main')?.classList.remove('hidden'); document.getElementById('app-footer')?.classList.remove('hidden'); document.getElementById('header-user-name').textContent = name || email.split('@')[0]; if (name) document.getElementById('chat-sender-name').value = name; if (division) document.getElementById('chat-sender-division').value = division; saveChatProfile(); updateAllProgressUI(); switchTab('beranda'); if (typeof lucide !== 'undefined') lucide.createIcons(); };
         function toggleAuthPasswordVisibility() { const pw = document.getElementById('auth-password'); pw.type = pw.type === 'password' ? 'text' : 'password'; }
         async function handleAuthLogin(e) { e.preventDefault(); const errBox = document.getElementById('auth-error-box'); errBox.classList.add('hidden'); try { await window.loginWithAuthGate({ email: document.getElementById('auth-email').value, password: document.getElementById('auth-password').value, division: document.getElementById('auth-division').value }); showToast('Berhasil masuk!'); } catch (err) { document.getElementById('auth-error-text').textContent = err.message; errBox.classList.remove('hidden'); } }
         async function handleAuthLogout() { await window.logoutFromAuthGate(); showToast('Anda telah keluar'); }
