@@ -70,6 +70,8 @@
             addDoc,
             deleteDoc,
             doc,
+            getDoc,
+            setDoc,
             onSnapshot,
             query,
             orderBy,
@@ -106,12 +108,113 @@
         const auth = getAuth(app);
         const db = getFirestore(app);
 
+        const WORKSPACE_SYNC = {
+            unsubs: [],
+            applyingRemote: false,
+            timers: {}
+        };
+
+        function workspaceDocRef(collectionName) {
+            return doc(db, "artifacts", appId, "public", "data", collectionName, "main");
+        }
+
+        window.pushWorkspaceToFirestore = function (collectionName, payload) {
+            const user = auth.currentUser;
+            if (!user || WORKSPACE_SYNC.applyingRemote) return;
+
+            clearTimeout(WORKSPACE_SYNC.timers[collectionName]);
+            WORKSPACE_SYNC.timers[collectionName] = setTimeout(async () => {
+                try {
+                    await setDoc(
+                        workspaceDocRef(collectionName),
+                        {
+                            ...payload,
+                            updatedBy: user.email || user.uid,
+                            updatedAtMs: Date.now(),
+                            updatedAt: serverTimestamp()
+                        },
+                        { merge: true }
+                    );
+                } catch (err) {
+                    console.error("Workspace sync write error:", collectionName, err);
+                }
+            }, 350);
+        };
+
+        function startWorkspaceSync() {
+            stopWorkspaceSync();
+            if (!auth.currentUser) return;
+
+            const bindings = [
+                {
+                    col: "workspace_state",
+                    onData: (data) => {
+                        if (typeof window.applyRemoteWorkspaceState === "function") {
+                            window.applyRemoteWorkspaceState(data);
+                        }
+                    }
+                },
+                {
+                    col: "workspace_journal",
+                    onData: (data) => {
+                        if (Array.isArray(data.items) && typeof window.applyRemoteJournal === "function") {
+                            window.applyRemoteJournal(data.items);
+                        }
+                    }
+                },
+                {
+                    col: "workspace_bcsf",
+                    onData: (data) => {
+                        if (Array.isArray(data.communities) && typeof window.applyRemoteBcsf === "function") {
+                            window.applyRemoteBcsf(data.communities);
+                        }
+                    }
+                },
+                {
+                    col: "workspace_notes",
+                    onData: (data) => {
+                        if (Array.isArray(data.notes) && typeof window.applyRemoteNotes === "function") {
+                            window.applyRemoteNotes(data.notes);
+                        }
+                    }
+                }
+            ];
+
+            WORKSPACE_SYNC.unsubs = bindings.map(({ col, onData }) =>
+                onSnapshot(
+                    workspaceDocRef(col),
+                    (snap) => {
+                        if (!snap.exists()) return;
+                        WORKSPACE_SYNC.applyingRemote = true;
+                        try {
+                            onData(snap.data() || {});
+                        } finally {
+                            setTimeout(() => {
+                                WORKSPACE_SYNC.applyingRemote = false;
+                            }, 50);
+                        }
+                    },
+                    (err) => console.error("Workspace sync listener error:", col, err)
+                )
+            );
+        }
+
+        function stopWorkspaceSync() {
+            WORKSPACE_SYNC.unsubs.forEach((fn) => {
+                try { fn(); } catch (_) {}
+            });
+            WORKSPACE_SYNC.unsubs = [];
+            Object.values(WORKSPACE_SYNC.timers).forEach((t) => clearTimeout(t));
+            WORKSPACE_SYNC.timers = {};
+        }
+
         window.lirikChat = {
             enabled: false,
             authMode: "firebase",
             db,
             auth,
             user: null,
+            profile: null,
             appId,
             messages: [],
             unsubscribe: null,
@@ -119,6 +222,33 @@
             unreadCount: 0,
             seenIds: new Set()
         };
+
+        async function loadOfficialMemberProfile(user) {
+            const cleanEmail = (user?.email || "").toLowerCase();
+            const fallback = {
+                email: cleanEmail,
+                name: user?.displayName || cleanEmail.split("@")[0] || "Pengurus",
+                division: resolveDivisionFromEmail(cleanEmail) || "Anggota",
+                role: "member",
+                verified: false
+            };
+            try {
+                const snap = await getDoc(doc(db, "users", user.uid));
+                if (snap.exists()) {
+                    const d = snap.data() || {};
+                    return {
+                        email: cleanEmail,
+                        name: d.name || fallback.name,
+                        division: d.division || fallback.division,
+                        role: d.role || "member",
+                        verified: true
+                    };
+                }
+            } catch (err) {
+                console.warn("Official profile fallback:", err?.code || err?.message);
+            }
+            return fallback;
+        }
 
         function resolveDivisionFromEmail(email) {
             const prefix = (email || "").split("@")[0].toLowerCase().trim();
@@ -226,27 +356,13 @@
             );
         }
 
-        window.loginWithAuthGate = async function ({ email, password, division }) {
+        window.loginWithAuthGate = async function ({ email, password }) {
             const cleanEmail = (email || "").trim().toLowerCase();
             if (!cleanEmail || !password) {
                 throw new Error("Email dan password wajib diisi.");
             }
             try {
-                const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-                const resolvedDiv = division || resolveDivisionFromEmail(cleanEmail) || "Pengurus Inti";
-                let existing = {};
-                try {
-                    existing = JSON.parse(localStorage.getItem(CHAT_PROFILE_STORAGE_KEY) || "{}");
-                } catch (_) {}
-                const sameUser = existing.email === cleanEmail;
-                localStorage.setItem(
-                    CHAT_PROFILE_STORAGE_KEY,
-                    JSON.stringify({
-                        email: cleanEmail,
-                        sender: (sameUser && existing.sender) ? existing.sender : (cred.user.displayName || cleanEmail.split("@")[0]),
-                        division: division || (sameUser && existing.division ? existing.division : resolvedDiv)
-                    })
-                );
+                await signInWithEmailAndPassword(auth, cleanEmail, password);
             } catch (err) {
                 console.error("Firebase login error:", err?.code, err?.message);
                 throw new Error(mapAuthError(err));
@@ -254,11 +370,13 @@
         };
 
         window.logoutFromAuthGate = async function () {
+            stopWorkspaceSync();
             if (window.lirikChat.unsubscribe) {
                 window.lirikChat.unsubscribe();
                 window.lirikChat.unsubscribe = null;
             }
             window.lirikChat.messages = [];
+            window.lirikChat.profile = null;
             window.lirikChat.initialLoaded = false;
             window.lirikChat.unreadCount = 0;
             window.lirikChat.seenIds.clear();
@@ -266,18 +384,21 @@
             await signOut(auth);
         };
 
-        window.sendChatMessageToBackend = async function ({ channel, sender, division, text }) {
+        window.sendChatMessageToBackend = async function ({ channel, text }) {
             const user = auth.currentUser;
-            if (!user) {
+            const profile = window.lirikChat.profile;
+            if (!user || !profile) {
                 throw new Error("Sesi login belum aktif. Silakan login kembali.");
             }
+            const cleanText = (text || "").trim().slice(0, 1000);
+            if (!cleanText) return;
             const nowMs = Date.now();
             const colRef = collection(db, "artifacts", appId, "public", "data", "lirik_team_chat");
             await addDoc(colRef, {
                 channel: channel || "umum",
-                sender,
-                division,
-                text,
+                sender: profile.name,
+                division: profile.division,
+                text: cleanText,
                 uid: user.uid,
                 email: user.email || "",
                 createdAtMs: nowMs,
@@ -296,34 +417,32 @@
 
         function startAuthListener() {
             try { localStorage.removeItem(LEGACY_LOCAL_AUTH_KEY); } catch (_) {}
-            onAuthStateChanged(auth, (user) => {
+            onAuthStateChanged(auth, async (user) => {
                 window.lirikChat.user = user;
                 window.lirikChat.enabled = !!user;
 
                 if (user) {
-                    const cleanEmail = (user.email || "").toLowerCase();
-                    let saved = {};
-                    try {
-                        saved = JSON.parse(localStorage.getItem(CHAT_PROFILE_STORAGE_KEY) || "{}");
-                    } catch (_) {}
-                    const sameUser = saved.email === cleanEmail;
-                    const displayName = (sameUser && saved.sender)
-                        ? saved.sender
-                        : (user.displayName || cleanEmail.split("@")[0] || "Pengurus");
-                    const division = (sameUser && saved.division)
-                        ? saved.division
-                        : (resolveDivisionFromEmail(cleanEmail) || "Pengurus Inti");
-
+                    const profile = await loadOfficialMemberProfile(user);
+                    window.lirikChat.profile = profile;
                     subscribeMessages();
+                    startWorkspaceSync();
                     if (typeof window.onAuthSuccess === "function") {
-                        window.onAuthSuccess({ email: cleanEmail, name: displayName, division, mode: "firebase" });
+                        window.onAuthSuccess({
+                            email: profile.email,
+                            name: profile.name,
+                            division: profile.division,
+                            verified: profile.verified,
+                            mode: "firebase"
+                        });
                     }
                 } else {
+                    stopWorkspaceSync();
                     if (window.lirikChat.unsubscribe) {
                         window.lirikChat.unsubscribe();
                         window.lirikChat.unsubscribe = null;
                     }
                     window.lirikChat.messages = [];
+                    window.lirikChat.profile = null;
                     window.lirikChat.initialLoaded = false;
                     window.lirikChat.unreadCount = 0;
                     window.lirikChat.seenIds.clear();
@@ -1051,16 +1170,14 @@
                     </div>
                     <div class="space-y-1" id="chat-channels-list"></div>
                     <div class="mt-auto pt-3 border-t border-cream-200 space-y-2">
-                        <input type="text" id="chat-sender-name" oninput="saveChatProfile()" placeholder="Nama kamu..." class="w-full px-3 py-1.5 text-xs bg-white border border-cream-300 rounded-lg focus:outline-none focus:border-maroon">
-                        <select id="chat-sender-division" onchange="saveChatProfile()" class="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-cream-300 rounded-lg focus:outline-none focus:border-maroon">
-                            <option value="Pengurus Inti">Pengurus Inti</option>
-                            <option value="Kewirausahaan, Inventaris & Logistik">Kewirausahaan &amp; Logistik</option>
-                            <option value="Hubungan & Relasi">Hubungan &amp; Relasi</option>
-                            <option value="Pengembangan & Pemberdayaan">Pengembangan &amp; Pemberdayaan</option>
-                            <option value="ELSIS">ELSIS</option>
-                            <option value="Manajemen Acara">Manajemen Acara</option>
-                            <option value="Kreatif & Media">Kreatif &amp; Media</option>
-                        </select>
+                        <div class="px-3 py-2 bg-white border border-cream-300 rounded-lg">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="text-[10px] font-bold uppercase tracking-wider text-charcoal-subtle">Identitas Terkunci</span>
+                                <i data-lucide="lock" class="w-3 h-3 text-maroon"></i>
+                            </div>
+                            <div id="chat-sender-name-display" class="text-xs font-bold text-maroon-dark mt-0.5 truncate">-</div>
+                            <div id="chat-sender-division-display" class="text-[11px] font-semibold text-maroon mt-0.5 truncate">-</div>
+                        </div>
                     </div>
                 </aside>
                 <div class="md:col-span-8 lg:col-span-9 flex flex-col">
@@ -1069,7 +1186,7 @@
                     </div>
                     <div id="chat-messages-list" class="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 bg-cream-100/50 max-h-[440px]"></div>
                     <form onsubmit="handleSendChat(event)" class="p-3 sm:p-4 bg-white border-t border-cream-200 flex items-end gap-2">
-                        <textarea id="chat-input" rows="2" required onkeydown="handleChatKeydown(event)" placeholder="Tulis pesan untuk tim &amp; divisi... (Enter untuk kirim)" class="flex-1 px-3 py-2 text-sm bg-cream-50 border border-cream-300 rounded-xl resize-none focus:outline-none focus:border-maroon"></textarea>
+                        <textarea id="chat-input" rows="2" maxlength="1000" required onkeydown="handleChatKeydown(event)" placeholder="Tulis pesan untuk tim &amp; divisi... (Enter untuk kirim)" class="flex-1 px-3 py-2 text-sm bg-cream-50 border border-cream-300 rounded-xl resize-none focus:outline-none focus:border-maroon"></textarea>
                         <button type="submit" id="chat-send-btn" class="px-4 py-2.5 rounded-xl bg-maroon hover:bg-maroon-dark text-cream text-xs font-semibold inline-flex items-center gap-1.5 shrink-0">
                             <i data-lucide="send" class="w-4 h-4 text-gold-light"></i><span>Kirim</span>
                         </button>
@@ -1681,7 +1798,56 @@
             notes: [], noteFilter: 'Semua'
         };
 
-        function escapeHtml(t) { const d = document.createElement('div'); d.textContent = t || ''; return d.innerHTML; }
+        function saveState(msg) {
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ agendaChecked: state.agendaChecked, kpiStatus: state.kpiStatus })); if (msg) showToast(msg); } catch (_) {}
+            window.pushWorkspaceToFirestore?.('workspace_state', { agendaChecked: state.agendaChecked, kpiStatus: state.kpiStatus });
+        }
+        function saveBcsfCommunities(msg) {
+            try { localStorage.setItem(BCSF_STORAGE_KEY, JSON.stringify(state.bcsfCommunities)); if (msg) showToast(msg); } catch (_) {}
+            window.pushWorkspaceToFirestore?.('workspace_bcsf', { communities: state.bcsfCommunities });
+        }
+        function saveJournalItems(msg) {
+            try { localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(state.journalItems)); if (msg) showToast(msg); } catch (_) {}
+            window.pushWorkspaceToFirestore?.('workspace_journal', { items: state.journalItems });
+        }
+        function saveNotes(msg) {
+            try { localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.notes)); if (msg) showToast(msg); } catch (_) {}
+            window.pushWorkspaceToFirestore?.('workspace_notes', { notes: state.notes });
+        }
+
+        window.applyRemoteWorkspaceState = function (data) {
+            state.agendaChecked = data.agendaChecked || {};
+            state.kpiStatus = data.kpiStatus || {};
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ agendaChecked: state.agendaChecked, kpiStatus: state.kpiStatus })); } catch (_) {}
+            updateAllProgressUI();
+            renderRoadmap();
+            renderKpiTable();
+        };
+        window.applyRemoteJournal = function (items) {
+            state.journalItems = items;
+            try { localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(state.journalItems)); } catch (_) {}
+            renderJournalChecklist();
+            renderDivisions();
+        };
+        window.applyRemoteBcsf = function (communities) {
+            state.bcsfCommunities = communities;
+            try { localStorage.setItem(BCSF_STORAGE_KEY, JSON.stringify(state.bcsfCommunities)); } catch (_) {}
+            renderBcsfTable();
+        };
+        window.applyRemoteNotes = function (notes) {
+            state.notes = notes;
+            try { localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.notes)); } catch (_) {}
+            renderNotes();
+        };
+
+        function escapeHtml(t) {
+            return String(t ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
         function showToast(msg) { const t = document.getElementById('toast'); document.getElementById('toast-msg').textContent = msg; t.classList.remove('translate-y-20', 'opacity-0'); setTimeout(() => t.classList.add('translate-y-20', 'opacity-0'), 2200); }
         function buildDefaultJournalItems() { return Array.from({ length: 24 }, (_, i) => ({ week: i + 1, month: JOURNAL_MONTHS[Math.floor(i / 4)], label: `Minggu ${(i % 4) + 1}`, division: DIVISIONS[i % DIVISIONS.length].name, title: '', done: false })); }
 
@@ -1691,10 +1857,6 @@
             try { const j = localStorage.getItem(JOURNAL_STORAGE_KEY); state.journalItems = j ? JSON.parse(j) : buildDefaultJournalItems(); } catch (_) { state.journalItems = buildDefaultJournalItems(); }
             try { const n = localStorage.getItem(NOTES_STORAGE_KEY); state.notes = n ? JSON.parse(n) : [...DEFAULT_NOTES]; } catch (_) { state.notes = [...DEFAULT_NOTES]; }
         }
-        function saveState(msg) { try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ agendaChecked: state.agendaChecked, kpiStatus: state.kpiStatus })); if (msg) showToast(msg); } catch (_) {} }
-        function saveBcsfCommunities(msg) { try { localStorage.setItem(BCSF_STORAGE_KEY, JSON.stringify(state.bcsfCommunities)); if (msg) showToast(msg); } catch (_) {} }
-        function saveJournalItems(msg) { try { localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(state.journalItems)); if (msg) showToast(msg); } catch (_) {} }
-        function saveNotes(msg) { try { localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(state.notes)); if (msg) showToast(msg); } catch (_) {} }
 
         function switchTab(tabId) {
             state.activeTab = tabId;
@@ -1898,7 +2060,7 @@
             }
         }
 
-        function saveChatProfile() { try { localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify({ email: window.lirikChat?.user?.email || '', sender: (document.getElementById('chat-sender-name')?.value || '').trim(), division: document.getElementById('chat-sender-division')?.value || 'Pengurus Inti' })); } catch (_) {} }
+        function saveChatProfile() { /* Profil dikunci ke akun Firebase Auth */ }
         window.getActiveTab = function () { return state.activeTab; };
         window.updateUnreadBadge = function () {
             const badge = document.getElementById('chat-unread-badge');
@@ -1958,10 +2120,48 @@
             const text = (input.value || '').trim();
             if (!text) return;
             try {
-                await window.sendChatMessageToBackend({ channel: state.activeChannel, sender: (document.getElementById('chat-sender-name').value || '').trim() || 'Anggota Lirik', division: document.getElementById('chat-sender-division').value || 'Pengurus Inti', text });
+                await window.sendChatMessageToBackend({ channel: state.activeChannel, text });
                 input.value = '';
             } catch (err) {
                 showToast(err?.message || 'Gagal mengirim pesan');
+            }
+        }
+        window.onAuthSuccess = function ({ email, name, division }) {
+            document.getElementById('auth-gate')?.classList.add('hidden');
+            document.getElementById('app-header')?.classList.remove('hidden');
+            document.getElementById('app-main')?.classList.remove('hidden');
+            document.getElementById('app-footer')?.classList.remove('hidden');
+            const displayName = name || (email || '').split('@')[0];
+            document.getElementById('header-user-name').textContent = displayName;
+            const nameEl = document.getElementById('chat-sender-name-display');
+            if (nameEl) nameEl.textContent = displayName;
+            const divEl = document.getElementById('chat-sender-division-display');
+            if (divEl) divEl.textContent = division || 'Anggota';
+            updateAllProgressUI();
+            switchTab('beranda');
+            if (typeof lucide !== 'undefined') lucide.createIcons();
+        };
+        function toggleAuthPasswordVisibility() { const pw = document.getElementById('auth-password'); pw.type = pw.type === 'password' ? 'text' : 'password'; }
+        async function handleAuthLogin(e) {
+            e.preventDefault();
+            const errBox = document.getElementById('auth-error-box');
+            const btn = document.getElementById('auth-submit-btn');
+            const lbl = document.getElementById('auth-submit-label');
+            errBox.classList.add('hidden');
+            if (btn) btn.disabled = true;
+            if (lbl) lbl.textContent = 'Memverifikasi...';
+            try {
+                await window.loginWithAuthGate({
+                    email: document.getElementById('auth-email').value,
+                    password: document.getElementById('auth-password').value
+                });
+                showToast('Berhasil masuk!');
+            } catch (err) {
+                document.getElementById('auth-error-text').textContent = err.message;
+                errBox.classList.remove('hidden');
+            } finally {
+                if (btn) btn.disabled = false;
+                if (lbl) lbl.textContent = 'Masuk ke Workspace';
             }
         }
 
@@ -2092,9 +2292,6 @@
 
         // AUTH GATE
         window.showAuthGate = function () { document.getElementById('auth-gate')?.classList.remove('hidden'); document.getElementById('app-header')?.classList.add('hidden'); document.getElementById('app-main')?.classList.add('hidden'); document.getElementById('app-footer')?.classList.add('hidden'); if (typeof lucide !== 'undefined') lucide.createIcons(); };
-        window.onAuthSuccess = function ({ email, name, division }) { document.getElementById('auth-gate')?.classList.add('hidden'); document.getElementById('app-header')?.classList.remove('hidden'); document.getElementById('app-main')?.classList.remove('hidden'); document.getElementById('app-footer')?.classList.remove('hidden'); document.getElementById('header-user-name').textContent = name || email.split('@')[0]; if (name) document.getElementById('chat-sender-name').value = name; if (division) document.getElementById('chat-sender-division').value = division; saveChatProfile(); updateAllProgressUI(); switchTab('beranda'); if (typeof lucide !== 'undefined') lucide.createIcons(); };
-        function toggleAuthPasswordVisibility() { const pw = document.getElementById('auth-password'); pw.type = pw.type === 'password' ? 'text' : 'password'; }
-        async function handleAuthLogin(e) { e.preventDefault(); const errBox = document.getElementById('auth-error-box'); errBox.classList.add('hidden'); try { await window.loginWithAuthGate({ email: document.getElementById('auth-email').value, password: document.getElementById('auth-password').value, division: document.getElementById('auth-division').value }); showToast('Berhasil masuk!'); } catch (err) { document.getElementById('auth-error-text').textContent = err.message; errBox.classList.remove('hidden'); } }
         async function handleAuthLogout() { await window.logoutFromAuthGate(); showToast('Anda telah keluar'); }
 
         window.addEventListener('DOMContentLoaded', () => {
